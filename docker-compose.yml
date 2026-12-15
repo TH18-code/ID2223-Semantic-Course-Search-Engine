@@ -1,0 +1,25 @@
+# Docker file to orechestreate other files
+services:
+    gui:
+        build:
+            context: ./gui
+            dockerfile: Dockerfile
+        environment:
+            VOTE_API_URL: http://localhost:80
+        volumes:
+            - ./gui:/gui
+            - /gui/node_modules
+        ports:
+            - "5173:5173"
+    eval_api:
+        build:
+            context: ./evaluation
+            dockerfile: Dockerfile
+        environment:
+            - DATABASE_URL=sqlite:////data/app.db
+        volumes:
+            - ./sqlite_data:/data
+            - ./evaluation:/app
+        ports:
+            - "8000:80"
+        
