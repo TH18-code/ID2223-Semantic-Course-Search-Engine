@@ -1,0 +1,17 @@
+# File prodivded by Gemini
+
+# Web Framework & Server
+fastapi[standard]
+
+# SQL Database ORM & Drivers
+sqlalchemy
+# Uncomment the driver that matches your SQL database:
+psycopg[binary]      # PostgreSQL (modern psycopg 3)
+# pymysql            # MySQL / MariaDB
+# pyodbc             # Microsoft SQL Server
+
+# Google Gemini API SDK
+google-genai
+
+# Environment variable management (.env)
+python-dotenv
