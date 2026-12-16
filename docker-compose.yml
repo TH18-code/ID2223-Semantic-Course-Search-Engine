@@ -15,8 +15,11 @@ services:
         build:
             context: ./evaluation
             dockerfile: Dockerfile
+        env_file:
+            - .env
         environment:
             - DATABASE_URL=sqlite:////data/app.db
+            - PYTHONPATH=/app
         volumes:
             - ./sqlite_data:/data
             - ./evaluation:/app

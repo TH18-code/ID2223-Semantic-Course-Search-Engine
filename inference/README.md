@@ -42,7 +42,6 @@ http://localhost:81
 
 ```json
 {
-  "query_id": "a83b19c2-42f1-4d18-8231-123456789abc",
   "plans": [
     {
       "rank": 1,

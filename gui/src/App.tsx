@@ -1,122 +1,877 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
+import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
 import './App.css'
 
+const INFERENCE_URL = 'http://localhost:81/inference'
+const FEEDBACK_URL = 'http://localhost:8000/user_feedback'
+const EVAL_URL = 'http://localhost:8000/evaluation_entries'
+const STATUS_URL = 'http://localhost:8000/status'
+const STEPS = ['Learning goals', 'Study periods', 'Preferences']
+const MAX_LENGTH = 500
+
+export type Period = 1 | 2 | 3 | 4
+export type Rating = 'good' | 'bad'
+export type Language = 'sv' | 'en'
+export type CourseLevel = 'basic' | 'advanced' | 'both'
+export type RetrievalMethod = 'keyword' | 'semantic' | 'hybrid'
+type EvalMethod = RetrievalMethod | 'any'
+const METHODS: readonly [RetrievalMethod, string][] = [['keyword', 'Keyword'], ['semantic', 'Semantic'], ['hybrid', 'Hybrid']]
+const methodLabel = (method: RetrievalMethod) => METHODS.find(([key]) => key === method)?.[1] ?? method
+
+export interface InferenceRequest {
+  retrieval_method: RetrievalMethod
+  learning_goal: string
+  periods: Period[]
+  max_total_credits: number | null
+  course_language: Language
+  course_level: CourseLevel
+  no_exams: boolean
+  project_included: boolean
+}
+
+export interface Course {
+  code: string
+  name: string
+  credits?: number | null
+  periods?: Period[] | null
+  url: string
+}
+
+export interface StudyPlan {
+  rank: number
+  title: string
+  explanation: string
+  courses: Course[]
+}
+
+export interface InferenceResponse {
+  query_id: string
+  plans: StudyPlan[]
+}
+
+export interface FeedbackRequest {
+  query_id: string
+  rating: Rating
+}
+
+export interface FeedbackResponse {
+  success: boolean
+  message?: string
+}
+
+export interface ApiError {
+  message: string
+}
+
+interface FormState {
+  retrieval_method: RetrievalMethod
+  learning_goal: string
+  periods: Period[]
+  max_total_credits: string
+  course_language: Language | ''
+  course_level: CourseLevel
+  no_exams: boolean
+  project_included: boolean
+}
+
+const PERIODS: readonly Period[] = [1, 2, 3, 4]
+const COURSE_LEVELS: readonly [CourseLevel, string][] = [
+  ['basic', 'Basic level'],
+  ['advanced', 'Advanced level'],
+  ['both', 'Both'],
+]
+const RATINGS = [['good', '👍 Good'], ['bad', '👎 Bad']] as const
+
+const initialForm = (): FormState => ({
+  retrieval_method: 'hybrid',
+  learning_goal: '',
+  periods: [],
+  max_total_credits: '',
+  course_language: '',
+  course_level: 'both',
+  no_exams: false,
+  project_included: false,
+})
+
+async function postJson(
+  url: string,
+  payload: InferenceRequest | FeedbackRequest,
+  expectJson = true,
+): Promise<unknown> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const body: unknown = await response.json()
+      if (isRecord(body) && typeof body.message === 'string') detail = body.message
+      else if (isRecord(body) && typeof body.error === 'string') detail = body.error
+    } catch { /* An error response need not contain JSON. */ }
+    throw new Error(detail || `Request failed (HTTP ${response.status}).`)
+  }
+  return expectJson ? response.json() : null
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isPeriod(value: unknown): value is Period {
+  return typeof value === 'number' && PERIODS.some(period => period === value)
+}
+
+function safeUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  try {
+    const url = new URL(value)
+    return ['http:', 'https:'].includes(url.protocol) ? url.href : undefined
+  } catch { return undefined }
+}
+
+function validCourse(value: unknown): value is Course {
+  return isRecord(value) && isText(value.name) && isText(value.code) &&
+    isText(value.url) && safeUrl(value.url) !== undefined &&
+    (value.credits == null || (typeof value.credits === 'number' &&
+      Number.isFinite(value.credits) && value.credits >= 0)) &&
+    (value.periods == null || (Array.isArray(value.periods) && value.periods.every(isPeriod)))
+}
+
+function validPlan(value: unknown): value is StudyPlan {
+  return isRecord(value) && typeof value.rank === 'number' &&
+    Number.isInteger(value.rank) && value.rank > 0 &&
+    isText(value.title) && isText(value.explanation) &&
+    Array.isArray(value.courses) && value.courses.every(validCourse)
+}
+
+function validResult(data: unknown): data is InferenceResponse {
+  return isRecord(data) && isText(data.query_id) && Array.isArray(data.plans) &&
+    data.plans.every(validPlan) &&
+    new Set(data.plans.map(plan => plan.rank)).size === data.plans.length
+}
+
+type Page = 'planner' | 'evaluation' | 'status'
+
+function currentPage(): Page {
+  switch (window.location.hash) {
+    case '#evaluation': return 'evaluation'
+    case '#status': return 'status'
+    default: return 'planner'
+  }
+}
+
 function App() {
-  const [count, setCount] = useState(0)
+  const [page, setPage] = useState<Page>(currentPage)
+  useEffect(() => {
+    const onHashChange = () => setPage(currentPage())
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
+  const [submitted, setSubmitted] = useState<InferenceRequest | null>(null)
+  const [retryMethod, setRetryMethod] = useState<RetrievalMethod>('keyword')
+  const [form, setForm] = useState<FormState>(initialForm)
+  const [step, setStep] = useState(0)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [result, setResult] = useState<InferenceResponse | null>(null)
+  const [feedback, setFeedback] = useState<Rating | ''>('')
+  const [feedbackLoading, setFeedbackLoading] = useState(false)
+  const [feedbackSent, setFeedbackSent] = useState(false)
+  const [feedbackError, setFeedbackError] = useState('')
+
+  function update<K extends keyof FormState>(key: K, value: FormState[K]) {
+    setForm(previous => ({ ...previous, [key]: value }))
+    setError('')
+  }
+
+  function togglePeriod(period: Period) {
+    setForm(previous => ({
+      ...previous,
+      periods: previous.periods.includes(period)
+        ? previous.periods.filter(p => p !== period)
+        : [...previous.periods, period].sort((a, b) => a - b),
+    }))
+    setError('')
+  }
+
+  function validateStep(index: number) {
+    if (index === 0 && (!form.learning_goal.trim() || form.learning_goal.length > MAX_LENGTH)) {
+      return 'Describe what you want to learn using 1–500 characters.'
+    }
+    if (index === 1) {
+      if (form.periods.length === 0) return 'Select at least one study period.'
+    }
+    if (index === 2) {
+      if (form.max_total_credits !== '' && (!Number.isFinite(Number(form.max_total_credits)) || Number(form.max_total_credits) <= 0)) {
+        return 'Enter a positive maximum number of credits or leave the field empty.'
+      }
+      if (form.course_language !== 'sv' && form.course_language !== 'en') return 'Select a course language.'
+    }
+    return ''
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (loading) return
+    setError('')
+    const problem = validateStep(step)
+    if (problem) { setError(problem); return }
+    if (step < STEPS.length - 1) { setStep(step + 1); return }
+
+    // Validate the entire form before sending, not only the current step.
+    for (let index = 0; index < STEPS.length; index++) {
+      const issue = validateStep(index)
+      if (issue) { setStep(index); setError(issue); return }
+    }
+
+    if (form.course_language === '') return
+
+    const payload: InferenceRequest = {
+      retrieval_method: form.retrieval_method,
+      learning_goal: form.learning_goal.trim(),
+      periods: form.periods,
+      max_total_credits: form.max_total_credits === '' ? null : Number(form.max_total_credits),
+      course_language: form.course_language,
+      course_level: form.course_level,
+      no_exams: form.no_exams,
+      project_included: form.project_included,
+    }
+
+    await runInference(payload)
+  }
+
+  async function runInference(payload: InferenceRequest) {
+    if (loading || feedbackLoading) return
+    setError('')
+    setLoading(true)
+    try {
+      const data = await postJson(INFERENCE_URL, payload)
+      if (!validResult(data)) throw new Error('The server returned an invalid response format.')
+      setResult({ ...data, plans: [...data.plans].sort((a, b) => a.rank - b.rank) })
+      setSubmitted(payload)
+      setRetryMethod(METHODS.find(([method]) => method !== payload.retrieval_method)![0])
+      setFeedback('')
+      setFeedbackSent(false)
+      setFeedbackError('')
+    } catch (err) {
+      setError(err instanceof TypeError
+        ? 'Could not reach the inference service. Check that it is running and allows requests from this site.'
+        : err instanceof Error ? err.message : 'Something went wrong. Please try again.')
+    } finally { setLoading(false) }
+  }
+
+  async function sendFeedback(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!result || !feedback || loading || feedbackLoading || feedbackSent) return
+    setFeedbackError('')
+    setFeedbackLoading(true)
+    try {
+      // Any successful HTTP 2xx response acknowledges feedback (including 204).
+      await postJson(FEEDBACK_URL, { query_id: result.query_id, rating: feedback }, false)
+      setFeedbackSent(true)
+    } catch (err) {
+      setFeedbackError(err instanceof TypeError
+        ? 'Could not reach the feedback service. Please try again.'
+        : err instanceof Error ? err.message : 'Could not send feedback. Please try again.')
+    } finally { setFeedbackLoading(false) }
+  }
+
+  function newRequest() {
+    setForm(initialForm())
+    setStep(0)
+    setResult(null)
+    setSubmitted(null)
+    setError('')
+    setFeedback('')
+    setFeedbackSent(false)
+    setFeedbackError('')
+  }
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.tsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+    <main className="planner">
+      <header className="site-header">
+        <div className="brand"><span className="brand-mark" aria-hidden="true">↗</span> Course Planner</div>
+        <nav className="site-nav" aria-label="Main navigation">
+          <a href="#planner" aria-current={page === 'planner' ? 'page' : undefined}>Course planner</a>
+          <a href="#evaluation" aria-current={page === 'evaluation' ? 'page' : undefined}>Evaluation</a>
+          <a href="#status" aria-current={page === 'status' ? 'page' : undefined}>Status</a>
+        </nav>
+      </header>
 
-      <div className="ticks"></div>
+      {page === 'status' ? <StatusPage /> : page === 'evaluation' ? <EvaluationPage /> : !result ? (
+        <section className="form-view" aria-labelledby="page-title">
+          <div className="intro">
+            <p className="eyebrow">Personalized study planning</p>
+            <h1 id="page-title">What do you want to learn?</h1>
+            <p>Tell us about your goals and preferences. We’ll find courses and suggest study plans that fit.</p>
+          </div>
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+          <ol className="steps" aria-label="Form progress">
+            {STEPS.map((label, index) => (
+              <li key={label} className={index === step ? 'active' : index < step ? 'complete' : ''}
+                  aria-current={index === step ? 'step' : undefined}>
+                <span className="step-number">{index < step ? '✓' : index + 1}</span>
+                <span>{label}</span>
+              </li>
+            ))}
+          </ol>
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+          <form className="panel form-panel" onSubmit={handleSubmit} noValidate aria-busy={loading}>
+            <div className="step-caption">STEP {step + 1} OF {STEPS.length}</div>
+            {step === 0 && (
+              <>
+                <h2>Describe your learning goals</h2>
+                <p className="muted">Include subjects, skills or areas you would like to explore.</p>
+                <label htmlFor="learning-goal">What would you like to study? <span className="required">*</span></label>
+                <textarea id="learning-goal" value={form.learning_goal}
+                  onChange={event => update('learning_goal', event.target.value)}
+                  maxLength={MAX_LENGTH} rows={6} required aria-describedby="goal-count"
+                  placeholder="For example, I want to learn more about machine learning, robotics and practical AI applications." />
+                <div className="field-note" id="goal-count">{form.learning_goal.length} / {MAX_LENGTH} characters</div>
+              </>
+            )}
+            {step === 1 && (
+              <>
+                <h2>Choose your study periods</h2>
+                <p className="muted">Select all periods in which you would like to take courses.</p>
+                <fieldset>
+                  <legend>Study periods <span className="required">*</span></legend>
+                  <div className="period-grid">
+                    {PERIODS.map(period => (
+                      <label key={period} className={`choice ${form.periods.includes(period) ? 'selected' : ''}`}>
+                        <input type="checkbox" checked={form.periods.includes(period)} onChange={() => togglePeriod(period)} />
+                        <span>Period {period}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="hint">Select at least one period.</p>
+                </fieldset>
+              </>
+            )}
+            {step === 2 && (
+              <>
+                <h2>Tell us your preferences</h2>
+                <p className="muted">Choose the limits and course requirements for your study plan.</p>
+                <div className="preference-field">
+                  <label htmlFor="max-total-credits">Max total credits <span className="optional">Optional</span></label>
+                  <div className="credit-input">
+                    <input id="max-total-credits" type="number" min="0" step="any" inputMode="decimal"
+                      placeholder="e.g. 15" value={form.max_total_credits} disabled={loading}
+                      aria-describedby="credits-hint"
+                      onChange={event => update('max_total_credits', event.target.value)} />
+                    <span>credits</span>
+                  </div>
+                  <p className="hint" id="credits-hint">Maximum combined credits across all selected periods. Leave blank for no limit.</p>
+                </div>
+                <fieldset className="preference-field" disabled={loading}>
+                  <legend>Course language <span className="required">*</span></legend>
+                  <div className="language-grid">
+                    <label className="choice">
+                      <input type="radio" name="course-language" value="sv" required
+                        checked={form.course_language === 'sv'} onChange={() => update('course_language', 'sv')} />
+                      <span>Swedish</span>
+                    </label>
+                    <label className="choice">
+                      <input type="radio" name="course-language" value="en" required
+                        checked={form.course_language === 'en'} onChange={() => update('course_language', 'en')} />
+                      <span>English</span>
+                    </label>
+                  </div>
+                </fieldset>
+                <fieldset className="preference-field" disabled={loading}>
+                  <legend>Course level</legend>
+                  <div className="level-grid">
+                    {COURSE_LEVELS.map(([value, label]) => (
+                      <label key={value} className="choice">
+                        <input type="radio" name="course-level" value={value}
+                          checked={form.course_level === value} onChange={() => update('course_level', value)} />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="hint">Choose Both to allow courses at either level.</p>
+                </fieldset>
+                <div className="preference-field">
+                  <label htmlFor="retrieval-method">Retrieval method</label>
+                  <select id="retrieval-method" value={form.retrieval_method} disabled={loading}
+                    onChange={event => update('retrieval_method', event.target.value as RetrievalMethod)}>
+                    {METHODS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </div>
+                <fieldset className="preference-field" disabled={loading}>
+                  <legend>Course requirements</legend>
+                  <div className="requirement-grid">
+                    <label className="choice requirement-choice">
+                      <input type="checkbox" checked={form.no_exams}
+                        onChange={event => update('no_exams', event.target.checked)} />
+                      <span>No exams <small>Only recommend courses without exams.</small></span>
+                    </label>
+                    <label className="choice requirement-choice">
+                      <input type="checkbox" checked={form.project_included}
+                        onChange={event => update('project_included', event.target.checked)} />
+                      <span>Project included <small>Only recommend courses that include a project.</small></span>
+                    </label>
+                  </div>
+                </fieldset>
+              </>
+            )}
+            {error && <p className="error" role="alert">{error}</p>}
+            <div className="form-actions">
+              {step > 0 ? <button type="button" className="button secondary" disabled={loading}
+                onClick={() => { setStep(step - 1); setError('') }}>← Back</button> : <span />}
+              <button type="submit" className="button primary" disabled={loading}>
+                {loading ? 'Finding study plans…' : step === 2 ? 'Find study plans →' : 'Continue →'}
+              </button>
+            </div>
+            {loading && <p className="loading-note" role="status">Generating course recommendations based on your preferences.</p>}
+          </form>
+        </section>
+      ) : (
+        <section className="results-view" aria-labelledby="results-title">
+          <div className="results-header">
+            <div className="intro">
+              <p className="eyebrow">Your recommendations</p>
+              <h1 id="results-title">Your study plans</h1>
+              <p>{result.plans.length ? `${result.plans.length} ranked ${result.plans.length === 1 ? 'plan' : 'plans'} based on your learning goals and preferences.` : 'No matching study plans were found. Try adjusting your requirements.'}</p>
+            </div>
+            <button type="button" className="button secondary" onClick={newRequest} disabled={feedbackLoading || loading}>+ New request</button>
+          </div>
+          {submitted && (
+            <section className="panel rerun-panel" aria-label="Try another retrieval method">
+              <div>
+                <h2>Try another retrieval method</h2>
+                <p className="muted">Current results: <strong>{methodLabel(submitted.retrieval_method)}</strong>. Your learning goals and preferences will be reused.</p>
+              </div>
+              <form className="inline-form" onSubmit={event => {
+                event.preventDefault()
+                if (retryMethod !== submitted.retrieval_method) void runInference({ ...submitted, retrieval_method: retryMethod })
+              }}>
+                <div>
+                  <label htmlFor="retry-method">Retrieval method</label>
+                  <select id="retry-method" value={retryMethod} disabled={loading || feedbackLoading}
+                    onChange={event => setRetryMethod(event.target.value as RetrievalMethod)}>
+                    {METHODS.filter(([method]) => method !== submitted.retrieval_method).map(([value, label]) =>
+                      <option key={value} value={value}>{label}</option>
+                    )}
+                  </select>
+                </div>
+                <button className="button primary" type="submit" disabled={loading || feedbackLoading}>
+                  {loading ? 'Running…' : 'Run query again'}
+                </button>
+              </form>
+              {loading && <p className="loading-note" role="status">Finding new plans. Previous results remain visible until the request succeeds.</p>}
+              {error && <p className="error" role="alert">{error}</p>}
+            </section>
+          )}
+          <div className="plan-list" aria-busy={loading}>
+            {result.plans.map(plan => {
+              const hasCredits = plan.courses.length > 0 && plan.courses.every(course => Number.isFinite(course.credits))
+              const total = hasCredits ? plan.courses.reduce((sum, course) => sum + (course.credits ?? 0), 0) : null
+              return (
+                <article className="panel plan" key={plan.rank}>
+                  <div className="plan-heading">
+                    <span className={`rank ${plan.rank === 1 ? 'top-rank' : ''}`}>#{plan.rank}</span>
+                    <div className="plan-title"><h2>{plan.title}</h2><p className="muted">{plan.courses.length} {plan.courses.length === 1 ? 'course' : 'courses'}{total !== null ? ` · ${total} credits` : ''}</p></div>
+                    {plan.rank === 1 && <span className="best-match">Top recommendation</span>}
+                  </div>
+                  <p className="explanation">{plan.explanation}</p>
+                  <h3>Suggested courses</h3>
+                  {plan.courses.length ? <ul className="course-list">
+                    {plan.courses.map((course, index) => (
+                      <li key={`${course.code}-${index}`}>
+                        <div><span className="course-code">{course.code}</span>
+                          <a href={safeUrl(course.url)} target="_blank" rel="noopener noreferrer">{course.name} ↗</a></div>
+                        <div className="course-meta">
+                          {course.credits != null && <span>{course.credits} credits</span>}
+                          {course.periods && course.periods.length > 0 && <span>Period {course.periods.join(', ')}</span>}
+                        </div>
+                      </li>
+                    ))}
+                  </ul> : <p className="muted">No courses listed for this plan.</p>}
+                </article>
+              )
+            })}
+          </div>
+          <section className="panel feedback-panel" aria-labelledby="feedback-title">
+            {feedbackSent ? (
+              <div className="feedback-success" role="status"><span aria-hidden="true">✓</span><div><h2 id="feedback-title">Feedback sent</h2><p>Thank you for helping us improve course recommendations.</p></div></div>
+            ) : (
+              <form onSubmit={sendFeedback} aria-busy={feedbackLoading}>
+                <h2 id="feedback-title">Were these recommendations helpful?</h2>
+                <p className="muted">Your feedback helps us improve future study plans.</p>
+                <fieldset>
+                  <legend className="sr-only">Rate this response</legend>
+                  <div className="rating-options">
+                    {RATINGS.map(([value, label]) => (
+                      <label key={value} className={`choice ${feedback === value ? 'selected' : ''}`}>
+                        <input type="radio" name="rating" value={value} checked={feedback === value} disabled={feedbackLoading || loading}
+                          onChange={() => { setFeedback(value); setFeedbackError('') }} />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+                {feedbackError && <p className="error" role="alert">{feedbackError}</p>}
+                <button className="button primary" disabled={!feedback || feedbackLoading || loading} type="submit">{feedbackLoading ? 'Sending…' : 'Send feedback'}</button>
+              </form>
+            )}
+          </section>
+        </section>
+      )}
+      <footer>Course Planner · AI-assisted recommendations. Verify course details and eligibility before applying.</footer>
+    </main>
   )
 }
 
 export default App
+
+type MetricSummary = { min: number | null; max: number | null; mean: number | null; std: number | null }
+
+interface EvalEntry {
+  id: number
+  created_at: string
+  retrieval_method: string
+  cvr: number | null
+  llm_relevance_score: number | null
+  user_feedback: number | string | null
+}
+
+interface EvalResponse {
+  status: 'success'
+  data: EvalEntry[]
+  count: number
+  cvr: MetricSummary
+  llm_relevance_score: MetricSummary
+  user_feedback: MetricSummary
+}
+
+const METRICS = [
+  ['cvr', 'CVR'],
+  ['llm_relevance_score', 'LLM relevance score'],
+  ['user_feedback', 'User feedback'],
+] as const
+const STATS = [
+  ['min', 'Min'],
+  ['max', 'Max'],
+  ['mean', 'Mean'],
+  ['std', 'Std. dev.'],
+] as const
+const PAGE_SIZE = 20
+
+function nullableNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function validEvalEntry(value: unknown): value is EvalEntry {
+  return isRecord(value) && typeof value.id === 'number' && Number.isInteger(value.id)
+    && typeof value.created_at === 'string' && typeof value.retrieval_method === 'string'
+    && nullableNumber(value.cvr) && nullableNumber(value.llm_relevance_score)
+    && (nullableNumber(value.user_feedback) || typeof value.user_feedback === 'string')
+}
+
+function validSummary(value: unknown): value is MetricSummary {
+  return isRecord(value) && STATS.every(([key]) => nullableNumber(value[key]))
+}
+
+function validEvalResponse(value: unknown): value is EvalResponse {
+  return isRecord(value) && value.status === 'success'
+    && Array.isArray(value.data) && value.data.every(validEvalEntry)
+    && typeof value.count === 'number' && Number.isInteger(value.count) && value.count >= 0
+    && METRICS.every(([key]) => validSummary(value[key]))
+}
+
+function formatMetric(value: number | string | null): string {
+  if (value === null) return '—'
+  if (typeof value === 'string') return value
+  if (value !== 0 && Math.abs(value) < 0.0001) return value.toExponential(2)
+  return value.toLocaleString('en-US', { maximumFractionDigits: 4, useGrouping: false })
+}
+
+function MetricChart({ result }: { result: EvalResponse }) {
+  // All three groups use the same zero-based scale, including negative values if present.
+  const values = METRICS.flatMap(([key]) => STATS.map(([stat]) => result[key][stat]))
+    .filter((value): value is number => value !== null)
+  const low = Math.min(0, ...values)
+  const high = Math.max(0, ...values)
+  const upper = high === low ? 1 : high
+  const range = upper - low
+  const zero = ((0 - low) / range) * 100
+
+  return (
+    <section className="panel chart-panel" aria-labelledby="chart-title">
+      <h2 id="chart-title">Metric summary</h2>
+      <p className="muted">Statistics returned by the API for the selected entries. All charts share the same scale.</p>
+      <div className="metric-charts">
+        {METRICS.map(([key, title]) => {
+          const missing = result[key].min === null && result[key].max === null
+          return (
+            <div className="metric-chart" key={key}>
+              <h3>{title}</h3>
+              <div className="chart-body">
+                <div className="axis" aria-hidden="true">
+                  {[0, 1, 2, 3, 4].map(tick => (
+                    <span key={tick} style={{ top: tick * 25 + '%' }}>{formatMetric(upper - range * tick / 4)}</span>
+                  ))}
+                </div>
+                <div className="chart-columns">
+                  {STATS.map(([stat, label]) => {
+                    const value = result[key][stat]
+                    const height = value === null ? 0 : (Math.abs(value) / range) * 100
+                    const bottom = value !== null && value < 0 ? zero - height : zero
+                    return (
+                      <div className="chart-column" key={stat}>
+                        <div className="bar-track" aria-hidden="true">
+                          <span className="zero-line" style={{ bottom: zero + '%' }} />
+                          {value !== null && <span className={'chart-bar bar-' + stat} style={{ bottom: bottom + '%', height: height + '%' }} />}
+                        </div>
+                        <span className="stat-label">{label}</span>
+                        <strong className="stat-value" title={value === null ? 'Not available' : String(value)}>{formatMetric(value)}</strong>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+              {missing && <p className="hint">No minimum or maximum reported. Mean and standard deviation are displayed as returned by the API.</p>}
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+function EvaluationPage() {
+  const [amount, setAmount] = useState('100')
+  const [method, setMethod] = useState<EvalMethod>('any')
+  const [request, setRequest] = useState<{ amount: number; method: EvalMethod }>({ amount: 100, method: 'any' })
+  const [result, setResult] = useState<EvalResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [filterError, setFilterError] = useState('')
+  const [page, setPage] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    async function load() {
+      setLoading(true)
+      setError('')
+      setResult(null)
+      setPage(0)
+      const params = new URLSearchParams({ amount: String(request.amount), retrieval_method: request.method })
+      try {
+        const response = await fetch(EVAL_URL + '?' + params.toString(), { method: 'GET', signal: controller.signal })
+        if (!response.ok) throw new Error('Evaluation request failed (HTTP ' + response.status + ').')
+        const data: unknown = await response.json()
+        if (!validEvalResponse(data)) throw new Error('The evaluation service returned an invalid response format.')
+        if (!controller.signal.aborted) setResult(data)
+      } catch (err) {
+        if (!controller.signal.aborted) setError(err instanceof TypeError
+          ? 'Could not reach the evaluation service. Check that it is running and allows requests from this site.'
+          : err instanceof Error ? err.message : 'Could not fetch evaluation entries.')
+      } finally {
+        if (!controller.signal.aborted) setLoading(false)
+      }
+    }
+    void load()
+    return () => controller.abort()
+  }, [request])
+
+  function submitFilters(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const parsed = Number(amount)
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      setFilterError('Enter a positive whole number of entries.')
+      return
+    }
+    setFilterError('')
+    setRequest({ amount: parsed, method })
+  }
+
+  const total = result?.data.length ?? 0
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const rows = result?.data.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE) ?? []
+
+  return (
+    <section className="evaluation-view" aria-labelledby="eval-title">
+      <div className="intro">
+        <h1 id="eval-title">Retrieval evaluation</h1>
+        <p>Inspect recorded queries and compare their evaluation metrics.</p>
+      </div>
+      <form className="panel eval-filters" onSubmit={submitFilters} noValidate aria-busy={loading}>
+        <div className="inline-form">
+          <div>
+            <label htmlFor="eval-amount">Number of entries</label>
+            <input id="eval-amount" type="number" step="1" min="1" value={amount} disabled={loading}
+              onChange={event => { setAmount(event.target.value); setFilterError('') }} />
+          </div>
+          <div>
+            <label htmlFor="eval-method">Retrieval method</label>
+            <select id="eval-method" value={method} disabled={loading} onChange={event => setMethod(event.target.value as EvalMethod)}>
+              <option value="any">Any method</option>
+              {METHODS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </div>
+          <button type="submit" className="button primary" disabled={loading}>{loading ? 'Loading…' : 'Fetch entries'}</button>
+        </div>
+        {filterError && <p className="error" role="alert">{filterError}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
+      </form>
+      {loading && <p className="loading-note" role="status">Loading evaluation entries…</p>}
+      {result && (
+        <>
+          <MetricChart result={result} />
+          <section className="panel entries-panel" aria-labelledby="entry-title">
+            <div className="entries-heading">
+              <h2 id="entry-title">Evaluation entries</h2>
+              <span className="muted">{request.method === 'any' ? 'Any method' : methodLabel(request.method)} · {total} {total === 1 ? 'entry' : 'entries'}{result.count !== total ? ' · API count: ' + result.count : ''}</span>
+            </div>
+            {total === 0 ? <p className="muted">No entries match the selected filters.</p> : (
+              <>
+                <div className="table-scroll" tabIndex={0} role="region" aria-label="Evaluation entries table">
+                  <table className="eval-table">
+                    <thead><tr>
+                      <th scope="col">ID</th><th scope="col">Created at</th><th scope="col">Retrieval method</th>
+                      <th scope="col">CVR</th><th scope="col">LLM relevance</th><th scope="col">User feedback</th>
+                    </tr></thead>
+                    <tbody>
+                      {rows.map(entry => (
+                        <tr key={entry.id}>
+                          <td>{entry.id}</td>
+                          <td>{entry.created_at.replace('T', ' ')}</td>
+                          <td>{entry.retrieval_method}</td>
+                          <td>{formatMetric(entry.cvr)}</td>
+                          <td>{formatMetric(entry.llm_relevance_score)}</td>
+                          <td>{formatMetric(entry.user_feedback)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="pagination">
+                  <span role="status">Showing {page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, total)} of {total}</span>
+                  <div className="page-controls">
+                    <button className="button secondary" type="button" disabled={page === 0} onClick={() => setPage(p => p - 1)}>Previous</button>
+                    <span>Page {page + 1} / {pageCount}</span>
+                    <button className="button secondary" type="button" disabled={page >= pageCount - 1} onClick={() => setPage(p => p + 1)}>Next</button>
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
+        </>
+      )}
+    </section>
+  )
+}
+
+
+interface StatusResponse {
+  evaluation_api: boolean
+  database_status: boolean
+  gemini_status: boolean
+}
+
+const SERVICES = [
+  { key: 'evaluation_api', label: 'Evaluation API', positive: 'Available', negative: 'Unavailable' },
+  { key: 'database_status', label: 'Database', positive: 'Accessible', negative: 'Inaccessible' },
+  { key: 'gemini_status', label: 'Gemini', positive: 'Enabled', negative: 'Disabled' },
+] as const
+
+function validStatusResponse(value: unknown): value is StatusResponse {
+  return isRecord(value) && SERVICES.every(({ key }) => typeof value[key] === 'boolean')
+}
+
+function StatusPage() {
+  const [result, setResult] = useState<StatusResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [refresh, setRefresh] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let active = true
+    let timedOut = false
+    const timeout = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, 10000)
+
+    async function load() {
+      setLoading(true)
+      setError('')
+      setResult(null)
+      try {
+        const response = await fetch(STATUS_URL, {
+          method: 'GET',
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        if (!response.ok) throw new Error('Status request failed (HTTP ' + response.status + ').')
+        const data: unknown = await response.json()
+        if (!validStatusResponse(data)) throw new Error('The server returned an invalid status response.')
+        if (active) setResult(data)
+      } catch (err) {
+        if (active) setError(timedOut ? 'The status request timed out. Please try again.'
+          : err instanceof TypeError ? 'Could not reach the evaluation API.'
+          : err instanceof Error ? err.message : 'Could not fetch system status.')
+      } finally {
+        window.clearTimeout(timeout)
+        if (active) setLoading(false)
+      }
+    }
+
+    void load()
+    return () => {
+      active = false
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
+  }, [refresh])
+
+  return (
+    <section className="status-view" aria-labelledby="status-title">
+      <div className="intro">
+        <h1 id="status-title">System status</h1>
+      </div>
+      <section className="panel" aria-busy={loading}>
+        <div className="status-heading">
+          <h2>Service status</h2>
+          <button type="button" className="button secondary" disabled={loading}
+            onClick={() => setRefresh(previous => previous + 1)}>
+            {loading ? 'Checking…' : 'Refresh'}
+          </button>
+        </div>
+        <div className="table-scroll">
+          <table className="eval-table status-table">
+            <thead>
+              <tr><th scope="col">Service</th><th scope="col">Status</th></tr>
+            </thead>
+            <tbody>
+              {SERVICES.map(({ key, label, positive, negative }) => {
+                const state = result?.[key]
+                return (
+                  <tr key={key}>
+                    <th scope="row">{label}</th>
+                    <td>
+                      <span className={'status-badge ' + (state === true ? 'status-up' : state === false ? 'status-down' : 'status-unknown')}>
+                        <span className="status-dot" aria-hidden="true" />
+                        {loading ? 'Checking…' : state === true ? positive : state === false ? negative : 'Unknown'}
+                      </span>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+        {error && <p className="error" role="alert">{error}</p>}
+      </section>
+    </section>
+  )
+}
