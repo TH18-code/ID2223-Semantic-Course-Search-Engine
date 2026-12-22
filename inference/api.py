@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from inference.search_backend import DEFAULT_DB_PATH, rank_plans
+
+app = FastAPI(title="KTH Course Search & Plan Ranker API", version="0.1.0")
+
+# 允許 Vite 前端 (localhost:5173) 呼叫
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class Constraints(BaseModel):
+    semester: str | None = "Spring 2027"
+    language: str | None = "English"
+    course_level: str | None = "Second cycle"
+    periods: list[int] = Field(default_factory=lambda: [3, 4])
+    credit_budget: float | None = 15.0
+    exact_credits: bool = True
+    require_all_periods: bool = False
+    school_prefix: str | None = None
+    campus: str | None = None
+
+
+class RankPlansRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    constraints: Constraints = Field(default_factory=Constraints)
+    method: Literal["keyword", "semantic"] = "semantic"
+    top_k: int = Field(default=10, ge=1, le=50)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/rank-plans")
+def rank_plans_endpoint(req: RankPlansRequest) -> dict:
+    db_path = Path(DEFAULT_DB_PATH)
+    if not db_path.exists():
+        raise HTTPException(status_code=500, detail=f"Database not found: {db_path}")
+
+    return rank_plans(
+        query=req.query,
+        constraints=req.constraints.model_dump(),
+        method=req.method,
+        db_path=str(db_path),
+        top_k=req.top_k,
+    )
+
+_LEVEL_IN = {"advanced": "Second cycle", "basic": "First cycle", "phd": "Third cycle"}
+_LEVEL_OUT = {"Second cycle": "advanced", "First cycle": "basic", "Third cycle": "phd"}
+
+
+class InferenceConstraints(BaseModel):
+    max_total_credits: float | None = 15.0
+    course_level: str | None = None
+    course_language: str | None = None
+    no_exams: bool | None = None
+    project_included: bool | None = None
+    exact_credits: bool = True
+    require_all_periods: bool = False
+
+
+class InferenceRequest(BaseModel):
+    learning_goal: str = Field(..., min_length=1)
+    periods: list[int] = Field(default_factory=lambda: [3, 4])
+    constraints: InferenceConstraints = Field(default_factory=InferenceConstraints)
+    method: Literal["keyword", "semantic"] = "semantic"
+    top_k: int = Field(default=5, ge=1, le=50)
+
+
+@app.post("/inference")
+def inference_endpoint(req: InferenceRequest) -> dict:
+    db_path = Path(DEFAULT_DB_PATH)
+    if not db_path.exists():
+        raise HTTPException(status_code=500, detail=f"Database not found: {db_path}")
+
+    c = req.constraints
+    level_raw = (c.course_level or "").strip().lower()
+    mapped_level = _LEVEL_IN.get(level_raw, c.course_level)
+
+    internal_constraints = {
+        "semester": "Spring 2027",
+        "language": c.course_language,
+        "course_level": mapped_level,
+        "periods": req.periods,
+        "credit_budget": c.max_total_credits,
+        "exact_credits": c.exact_credits,
+        "require_all_periods": c.require_all_periods,
+        "no_exams": c.no_exams,
+        "project_included": c.project_included,
+    }
+
+    res = rank_plans(
+        query=req.learning_goal,
+        constraints=internal_constraints,
+        method=req.method,
+        db_path=str(db_path),
+        top_k=req.top_k,
+    )
+
+    plans_out = []
+    for p in res["plans"]:
+        courses_out = [
+            {
+                "code": co["code"],
+                "name": co["name"],
+                "credits": co["credits"],
+                "periods": co["periods"],
+                "course_level": _LEVEL_OUT.get(co["course_level"], co["course_level"]),
+                "course_language": (co["language"] or "").lower(),
+                "no_exams": co.get("no_exams"),
+                "project_included": co.get("project_included"),
+                "url": co["url"],
+            }
+            for co in p["courses"]
+        ]
+        names = " + ".join(co["name"] for co in courses_out)
+        plans_out.append(
+            {
+                "rank": p["rank"],
+                "title": names,
+                "explanation": f"Combined semantic/keyword score: {p['plan_score']} ({p['total_credits']} credits, periods {p['covered_periods']}).",
+                "courses": courses_out,
+            }
+        )
+
+    return {"plans": plans_out}
