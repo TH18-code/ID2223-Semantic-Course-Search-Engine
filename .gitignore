@@ -2,4 +2,3 @@ sqlite_data/
 sqlite_data/*
 .env
 venv
-course_data/databases/course_vector_database
