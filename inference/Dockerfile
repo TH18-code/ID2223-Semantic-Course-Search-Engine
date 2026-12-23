@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.hf_cache
 
 COPY inference/requirements.txt ./inference/requirements.txt
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
 RUN pip install --no-cache-dir -r inference/requirements.txt
 
 COPY inference/ ./inference/

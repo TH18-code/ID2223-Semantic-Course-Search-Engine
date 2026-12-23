@@ -1,6 +1,6 @@
 import statistics
 import time
-from search_backend import CourseSearchEngine
+from search_backend import DEFAULT_DB_PATH, CourseSearchEngine
 
 QUERIES = [
     "optimization and machine learning with strong theoretical foundations",
@@ -22,8 +22,8 @@ BASE_CONSTRAINTS = {
 
 
 def run_scope(label: str, school_prefix: str | None, runs: int = 10) -> None:
-    engine = CourseSearchEngine(db_path="course_data/course_database", school_prefix=school_prefix, enable_semantic=True)
-    device = str(engine.encoder.device) if engine.encoder else "n/a"
+    engine = CourseSearchEngine(db_path=DEFAULT_DB_PATH, school_prefix=school_prefix, enable_semantic=True)
+    device = str(getattr(engine.encoder, "device", "API")) if engine.encoder else "n/a"
     print(f"\n=== {label} (courses={len(engine.courses)}, offerings={len(engine.offerings)}, device={device}) ===")
     print(f"TF-IDF build: {engine.tfidf_build_sec:.3f}s | Semantic build: {engine.semantic_build_sec:.3f}s (cache_hit={engine.semantic_cache_hit})")
 

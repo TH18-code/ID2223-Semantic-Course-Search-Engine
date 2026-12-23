@@ -25,7 +25,9 @@ def calculate_cvr(
 
     # 2. Course language
     if con.course_language is not None:
-        if any(c.course_language != con.course_language for p in plans for c in p.courses):
+        language = con.course_language.strip().lower()
+        allowed_languages = {"english", "swedish"} if language == "both" else {language}
+        if any(c.course_language.strip().lower() not in allowed_languages for p in plans for c in p.courses):
             constraints_violated += 1
         num_of_constraints += 1
 

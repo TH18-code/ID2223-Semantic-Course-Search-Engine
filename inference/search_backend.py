@@ -4,17 +4,24 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Literal
-import re
 
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 SearchMethod = Literal["keyword", "semantic"]
-DEFAULT_DB_PATH = os.getenv("DATABASE_PATH", "course_data/course_database")
+DEFAULT_DB_PATH = os.getenv("DATABASE_PATH", "course_data/databases/course_database")
+VECTOR_DB_PATH = os.getenv("VECTOR_DB_PATH", "course_data/databases/course_vector_database")
+
+# Choose "gemini" for the precomputed Chroma embeddings or "minilm" for the local baseline.
+SEMANTIC_BACKEND: Literal["gemini", "minilm"] = "gemini"
+GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
+GEMINI_EMBEDDING_DIMENSION = 748
 
 
 def _parse_periods(raw: Any) -> list[int]:
@@ -50,26 +57,6 @@ def _safe_school_match(department: str | None, school_prefix: str | None) -> boo
     dept = (department or "").strip()
     return dept == school_prefix or dept.startswith(f"{school_prefix}/")
 
-# KTH 常見考試代碼與關鍵字（僅比對 examination 欄位）
-_EXAM_RE = re.compile(
-    r"\b(?:TEN[A-Z0-9]*|KON[A-Z0-9]*|written exam|oral exam|final exam|home exam|take-home exam|tentamen)\b",
-    re.IGNORECASE,
-)
-_PROJECT_RE = re.compile(
-    r"\b(?:PRO[A-Z0-9]*|XUPP|project|projekt|degree project)\b",
-    re.IGNORECASE,
-)
-
-
-def _parse_exam_flags(examination: str | None) -> tuple[bool | None, bool | None]:
-    """回傳 (no_exams, project_included)；若欄位為空則回傳 (None, None)。"""
-    text = (examination or "").strip()
-    if not text:
-        return None, None
-    has_exam = bool(_EXAM_RE.search(text))
-    has_project = bool(_PROJECT_RE.search(text))
-    return (not has_exam), has_project
-
 class CourseSearchEngine:
     def __init__(
         self,
@@ -82,7 +69,8 @@ class CourseSearchEngine:
         self.db_path = Path(db_path)
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.embedding_model_name = embedding_model
+        self.semantic_backend = SEMANTIC_BACKEND
+        self.embedding_model_name = GEMINI_EMBEDDING_MODEL if self.semantic_backend == "gemini" else embedding_model
         self.school_prefix = school_prefix
         self.scope_tag = f"school_{school_prefix}" if school_prefix else "all_kth"
 
@@ -107,6 +95,8 @@ class CourseSearchEngine:
         # 建立或讀取 SentenceTransformers 快取
         self.encoder = None
         self.embeddings: np.ndarray | None = None
+        self.course_info_collection = None
+        self.chroma_runtime_directory = None
         self.semantic_build_sec = 0.0
         self.semantic_cache_hit = False
         if enable_semantic:
@@ -119,11 +109,12 @@ class CourseSearchEngine:
             course_rows = conn.execute(
                 """
                 SELECT
-                    code, name, url, credits, course_level, department,examination,
+                    code, name, url, credits, course_level, department,
                     main_subject, grade_scale, is_pass_fail,
                     is_discontinued, is_being_discontinued,
                     description, course_content, learning_outcomes,
-                    eligibility, prerequisites, recommended_prerequisites
+                    eligibility, prerequisites, recommended_prerequisites,
+                    has_exam, has_exam_confidence, has_project, has_project_confidence
                 FROM Courses
                 ORDER BY code
                 """
@@ -133,9 +124,8 @@ class CourseSearchEngine:
                 d = dict(r)
                 if not _safe_school_match(d.get("department"), self.school_prefix):
                     continue
-                no_exams, project_included = _parse_exam_flags(d.get("examination"))
-                d["no_exams"] = no_exams
-                d["project_included"] = project_included
+                d["no_exams"] = None if d["has_exam"] is None else not bool(d["has_exam"])
+                d["project_included"] = None if d["has_project"] is None else bool(d["has_project"])
                 self.code_to_idx[d["code"]] = len(self.courses)
                 self.courses.append(d)
                 self.corpus_texts.append(_build_course_text(d))
@@ -171,6 +161,10 @@ class CourseSearchEngine:
         return h.hexdigest()
 
     def _init_semantic_index(self) -> None:
+        if self.semantic_backend == "gemini":
+            self._init_chroma_index()
+            return
+
         from sentence_transformers import SentenceTransformer
 
         t0 = time.perf_counter()
@@ -215,10 +209,38 @@ class CourseSearchEngine:
         self.embeddings = vectors
         self.semantic_build_sec = time.perf_counter() - t0
 
+    def _init_chroma_index(self) -> None:
+        import chromadb
+        from chromadb.utils.embedding_functions import GoogleGeminiEmbeddingFunction
+
+        t0 = time.perf_counter()
+        if not (Path(VECTOR_DB_PATH) / "chroma.sqlite3").is_file():
+            raise FileNotFoundError(f"Chroma database not found: {VECTOR_DB_PATH}")
+
+        # Chroma updates its SQLite file when opened. Use a writable copy of the
+        # checked-in database so inference does not change the original LFS files.
+        self.chroma_runtime_directory = tempfile.TemporaryDirectory(prefix="course-chroma-")
+        runtime_path = Path(self.chroma_runtime_directory.name) / "database"
+        shutil.copytree(VECTOR_DB_PATH, runtime_path)
+        chroma_client = chromadb.PersistentClient(path=str(runtime_path))
+        self.course_info_collection = chroma_client.get_collection(
+            name="course_info_collection",
+            embedding_function=None,
+        )
+        # Course documents were embedded with RETRIEVAL_DOCUMENT; queries use RETRIEVAL_QUERY.
+        self.encoder = GoogleGeminiEmbeddingFunction(
+            model_name=GEMINI_EMBEDDING_MODEL,
+            task_type="RETRIEVAL_QUERY",
+            dimension=GEMINI_EMBEDDING_DIMENSION,
+        )
+        self.semantic_cache_hit = True
+        self.semantic_build_sec = time.perf_counter() - t0
+
     def filter_offerings(self, constraints: dict[str, Any]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """硬性條件過濾，keyword 與 semantic 共用同一份候選清單。"""
         semester = constraints.get("semester")
-        language = constraints.get("language")
+        language = (constraints.get("language") or "").strip().lower()
+        allowed_languages = {"english", "swedish"} if language == "both" else {language} if language else set()
         course_level = constraints.get("course_level")
         allowed_periods = set(constraints.get("periods") or [])
         school_prefix = constraints.get("school_prefix")
@@ -233,7 +255,7 @@ class CourseSearchEngine:
                 continue
             if semester and (off.get("semester") or "").strip().lower() != semester.strip().lower():
                 continue
-            if language and (off.get("course_language") or "").strip().lower() != language.strip().lower():
+            if allowed_languages and (off.get("course_language") or "").strip().lower() not in allowed_languages:
                 continue
             if campus and (off.get("campus") or "").strip().lower() != campus.strip().lower():
                 continue
@@ -275,6 +297,9 @@ class CourseSearchEngine:
             return scores.astype(np.float32)
 
         if method == "semantic":
+            if self.semantic_backend == "gemini":
+                return self._score_chroma_courses(query, course_indices)
+
             if self.encoder is None or self.embeddings is None:
                 raise RuntimeError("Semantic index is not initialized (enable_semantic=True required).")
             q_emb = self.encoder.encode(
@@ -286,6 +311,30 @@ class CourseSearchEngine:
             return (self.embeddings[idx_arr] @ q_emb).astype(np.float32)
 
         raise ValueError(f"Unknown method: {method}")
+
+    def _score_chroma_courses(self, query: str, course_indices: list[int]) -> np.ndarray:
+        if self.encoder is None or self.course_info_collection is None:
+            raise RuntimeError("Chroma semantic index is not initialized.")
+
+        course_codes = [self.courses[i]["code"] for i in course_indices]
+        unique_codes = list(dict.fromkeys(course_codes))
+        query_embedding = self.encoder([query])[0]
+        results = self.course_info_collection.query(
+            query_embeddings=[query_embedding],
+            ids=unique_codes,
+            n_results=len(unique_codes),
+            include=["distances"],
+        )
+        # Chroma's stored cosine distance is 1 - cosine similarity.
+        # Restore the original candidate order for the existing plan ranker.
+        scores_by_code = {
+            code: 1.0 - distance
+            for code, distance in zip(results["ids"][0], results["distances"][0])
+        }
+        missing_codes = set(course_codes) - scores_by_code.keys()
+        if missing_codes:
+            raise RuntimeError(f"Missing Chroma embeddings for {len(missing_codes)} candidate courses.")
+        return np.asarray([scores_by_code[code] for code in course_codes], dtype=np.float32)
 
     def rank_plans(
         self,
@@ -425,7 +474,7 @@ class CourseSearchEngine:
 
 
 # 方便 Member 3 直接呼叫的模組級介面
-_ENGINE_CACHE: dict[tuple[str, str | None], CourseSearchEngine] = {}
+_ENGINE_CACHE: dict[tuple[str, str | None, str], CourseSearchEngine] = {}
 
 
 def rank_plans(
@@ -435,11 +484,14 @@ def rank_plans(
     db_path: str | Path = DEFAULT_DB_PATH,
     top_k: int = 10,
 ) -> dict[str, Any]:
-    key = (str(Path(db_path).resolve()), constraints.get("school_prefix"))
+    key = (str(Path(db_path).resolve()), constraints.get("school_prefix"), SEMANTIC_BACKEND)
     if key not in _ENGINE_CACHE:
         _ENGINE_CACHE[key] = CourseSearchEngine(
             db_path=db_path,
             school_prefix=constraints.get("school_prefix"),
-            enable_semantic=True,
+            enable_semantic=method == "semantic",
         )
-    return _ENGINE_CACHE[key].rank_plans(query, constraints, method=method, top_k=top_k)
+    engine = _ENGINE_CACHE[key]
+    if method == "semantic" and engine.encoder is None:
+        engine._init_semantic_index()
+    return engine.rank_plans(query, constraints, method=method, top_k=top_k)

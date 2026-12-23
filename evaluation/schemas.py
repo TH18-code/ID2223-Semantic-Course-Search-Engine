@@ -23,8 +23,8 @@ class Course(BaseModel):
     periods: List[int]
     course_level: str
     course_language: str
-    no_exams: bool
-    project_included: bool
+    no_exams: Optional[bool]
+    project_included: Optional[bool]
     url: str
 
 

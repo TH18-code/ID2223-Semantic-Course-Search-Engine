@@ -12,7 +12,7 @@ const MAX_LENGTH = 500
 
 export type Period = 1 | 2 | 3 | 4
 export type Rating = 'good' | 'bad'
-export type Language = 'swedish' | 'english'
+export type Language = 'swedish' | 'english' | 'both'
 export type CourseLevel = 'basic' | 'advanced' | 'both'
 export type RetrievalMethod = 'keyword' | 'semantic'
 type HistoricalMethod = RetrievalMethod | 'hybrid'
@@ -239,7 +239,7 @@ function App() {
       if (form.max_total_credits !== '' && (!Number.isFinite(Number(form.max_total_credits)) || Number(form.max_total_credits) <= 0)) {
         return 'Enter a positive maximum number of credits or leave the field empty.'
       }
-      if (form.course_language !== 'swedish' && form.course_language !== 'english') return 'Select a course language.'
+      if (form.course_language === '') return 'Select a course language.'
     }
     return ''
   }
@@ -426,6 +426,11 @@ function App() {
                       <input type="radio" name="course-language" value="english" required
                         checked={form.course_language === 'english'} onChange={() => update('course_language', 'english')} />
                       <span>English</span>
+                    </label>
+                    <label className="choice">
+                      <input type="radio" name="course-language" value="both" required
+                        checked={form.course_language === 'both'} onChange={() => update('course_language', 'both')} />
+                      <span>Both</span>
                     </label>
                   </div>
                 </fieldset>

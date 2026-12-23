@@ -104,7 +104,7 @@ def inference_endpoint(req: InferenceRequest) -> dict:
     )
 
     internal_constraints = {
-        "semester": "Spring 2027",
+        "semester": None, # TH note: i removed this constraint
         "language": c.course_language,
         "course_level": mapped_level,
         "periods": req.periods,
