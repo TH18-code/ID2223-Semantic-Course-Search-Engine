@@ -33,14 +33,17 @@ services:
       context: .
       dockerfile: inference/Dockerfile
     environment:
-      - DATABASE_PATH=/data/course_database
+      - DATABASE_PATH=/data/databases/course_database
       - PYTHONPATH=/app
+      - EVALUATION_URL=http://eval_api:80/automated_eval
     volumes:
       - ./course_data:/data:ro
       - ./inference/search_cache:/app/inference/search_cache
       - hf_cache:/app/.hf_cache
     ports:
       - "81:8001"
+    depends_on:
+      - eval_api
     restart: unless-stopped
 
 volumes:

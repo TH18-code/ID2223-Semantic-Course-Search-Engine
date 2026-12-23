@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Literal
+import os
 
+import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -10,6 +13,12 @@ from pydantic import BaseModel, Field
 from inference.search_backend import DEFAULT_DB_PATH, rank_plans
 
 app = FastAPI(title="KTH Course Search & Plan Ranker API", version="0.1.0")
+
+logger = logging.getLogger(__name__)
+EVALUATION_URL = os.getenv(
+    "EVALUATION_URL",
+    "http://localhost:8000/automated_eval"
+)
 
 # 允許 Vite 前端 (localhost:5173) 呼叫
 app.add_middleware(
@@ -89,7 +98,10 @@ def inference_endpoint(req: InferenceRequest) -> dict:
 
     c = req.constraints
     level_raw = (c.course_level or "").strip().lower()
-    mapped_level = _LEVEL_IN.get(level_raw, c.course_level)
+    mapped_level = (
+        None if level_raw in {"", "both"}
+        else _LEVEL_IN.get(level_raw, c.course_level)
+    )
 
     internal_constraints = {
         "semester": "Spring 2027",
@@ -137,4 +149,37 @@ def inference_endpoint(req: InferenceRequest) -> dict:
             }
         )
 
-    return {"plans": plans_out}
+    inference_result = {"plans": plans_out}
+    evaluation_payload = {
+        "user_query": {
+            "learning_goal": req.learning_goal,
+            "periods": req.periods,
+            "constraints": {
+                "max_total_credits": c.max_total_credits,
+                "course_level": (
+                    _LEVEL_OUT.get(mapped_level, mapped_level.lower())
+                    if mapped_level else None
+                ),
+                "course_language": (c.course_language or "").strip().lower() or None,
+                "no_exams": c.no_exams,
+                "project_included": c.project_included,
+            },
+        },
+        "inference_result": inference_result,
+        "retrieval_method": req.method,
+    }
+
+    query_id = None
+    try:
+        response = requests.post(
+            EVALUATION_URL,
+            json=evaluation_payload,
+            timeout=(3, 30),
+        )
+        response.raise_for_status()
+        query_id = response.json().get("id")
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        # Evaluation failure should not prevent returning the course plans.
+        logger.warning("Automated evaluation failed: %s", exc)
+
+    return {**inference_result, "query_id": query_id}

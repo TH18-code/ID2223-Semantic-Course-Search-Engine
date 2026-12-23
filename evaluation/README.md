@@ -118,7 +118,7 @@ The LLM relevance score uses the learning goal and the plans' ranks, titles, exp
 
 - `user_query`: requires `learning_goal` (string) and `periods` (list of integers). `constraints` and all individual constraint fields are optional and default to `null`.
 - `inference_result`: requires a `plans` array. Every plan requires all fields shown below, as does every course.
-- `retrieval_method`: required; must be exactly `"keyword"`, `"semantic"`, or `"hybrid"`.
+- `retrieval_method`: required; must be exactly `"keyword"`, or `"semantic"`.
 
 Course levels and languages are compared as exact strings. Use matching values in the query and course data, or omit/set a constraint to `null` if no restriction is intended. In particular, do not send `"both"` for an unrestricted course level. The requested periods are stored but are not evaluated by CVR.
 
@@ -159,7 +159,7 @@ Course levels and languages are compared as exact strings. Use matching values i
       }
     ]
   },
-  "retrieval_method": "hybrid"
+  "retrieval_method": "semantic"
 }
 ```
 
@@ -171,7 +171,7 @@ Course levels and languages are compared as exact strings. Use matching values i
   "id": 1,
   "cvr": 0.0,
   "llm_relevance_score": 0.5,
-  "retrieval_method": "hybrid"
+  "retrieval_method": "semantic"
 }
 ```
 
@@ -199,12 +199,12 @@ Returns the most recent evaluation entries, optionally filtered by retrieval met
 #### Query Parameters
 
 - `amount` (integer, optional, default: `10`): maximum number of entries to return. Use a positive integer; no positive minimum or maximum is currently enforced by the API.
-- `retrieval_method` (string, optional, default: `"any"`): `"any"`, `"keyword"`, `"semantic"`, or `"hybrid"`. The `"any"` option includes all retrieval methods.
+- `retrieval_method` (string, optional, default: `"any"`): `"any"`, `"keyword"`, or `"semantic"`. The `"any"` option includes all retrieval methods.
 
 **Example Request:**
 
 ```text
-GET /evaluation_entries?amount=10&retrieval_method=hybrid
+GET /evaluation_entries?amount=10&retrieval_method=semantic
 ```
 
 #### Response (`200 OK`)
@@ -216,7 +216,7 @@ GET /evaluation_entries?amount=10&retrieval_method=hybrid
     {
       "id": 2,
       "created_at": "2026-12-16T12:05:00",
-      "retrieval_method": "hybrid",
+      "retrieval_method": "semantic",
       "cvr": 0.5,
       "llm_relevance_score": 0.75,
       "user_feedback": 1.0
@@ -224,7 +224,7 @@ GET /evaluation_entries?amount=10&retrieval_method=hybrid
     {
       "id": 1,
       "created_at": "2026-12-16T12:00:00",
-      "retrieval_method": "hybrid",
+      "retrieval_method": "semantic",
       "cvr": 0.0,
       "llm_relevance_score": 0.5,
       "user_feedback": -1.0
@@ -267,7 +267,7 @@ For an invalid retrieval method:
 
 ```json
 {
-  "detail": "Invalid retrieval_method unknown. Allowed formats: \"any\", \"keyword\", \"semantic\", \"hybrid\""
+  "detail": "Invalid retrieval_method unknown. Allowed formats: \"any\", \"keyword\", \"semantic\", \"semantic\""
 }
 ```
 

@@ -69,5 +69,5 @@ def list_analysis(data_list: list[float]) -> dict[str, float | None]:
         "min":      min(cleaned_list),
         "max":      max(cleaned_list),
         "mean":     mean(cleaned_list),
-        "std":      stdev(cleaned_list),
+        "std":      stdev(cleaned_list) if len(cleaned_list) > 1 else 0.0,
     }
