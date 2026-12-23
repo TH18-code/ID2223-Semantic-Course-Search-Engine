@@ -2,3 +2,6 @@ sqlite_data/
 sqlite_data/*
 .env
 venv
+inference/search_cache/
+inference/inspect_database_structure.py
+__pycache__/
