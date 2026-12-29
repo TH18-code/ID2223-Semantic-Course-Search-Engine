@@ -8,8 +8,8 @@ services:
       VOTE_API_URL: http://localhost:80
       INFERENCE_API_URL: http://localhost:81
     volumes:
-      - ./gui:/gui
-      - /gui/node_modules
+      - ./gui:/app
+      - /app/node_modules
     ports:
       - "5173:5173"
 
@@ -21,10 +21,10 @@ services:
       - .env
     environment:
       - DATABASE_URL=sqlite:////data/app.db
-      - PYTHONPATH=/app
+      - PYTHONPATH=/api
     volumes:
       - ./sqlite_data:/data
-      - ./evaluation:/app
+      - ./evaluation:/api
     ports:
       - "8000:80"
 
@@ -41,6 +41,7 @@ services:
       - EVALUATION_URL=http://eval_api:80/automated_eval
     volumes:
       - ./course_data:/data:ro
+      - ./inference:/app/inference
       - ./inference/search_cache:/app/inference/search_cache
       - hf_cache:/app/.hf_cache
     ports:

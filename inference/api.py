@@ -135,6 +135,9 @@ def inference_endpoint(req: InferenceRequest) -> dict:
                 "course_language": (co["language"] or "").lower(),
                 "no_exams": co.get("no_exams"),
                 "project_included": co.get("project_included"),
+                "description": co.get("description") or "",
+                "course_content": co.get("course_content") or "",
+                "learning_outcomes": co.get("learning_outcomes") or "",
                 "url": co["url"],
             }
             for co in p["courses"]
@@ -163,8 +166,11 @@ def inference_endpoint(req: InferenceRequest) -> dict:
                 "course_language": (c.course_language or "").strip().lower() or None,
                 "no_exams": c.no_exams,
                 "project_included": c.project_included,
+                "exact_credits": c.exact_credits,
+                "require_all_periods": c.require_all_periods,
             },
         },
+        "plan_scores": [p['plan_score'] for p in res["plans"]],
         "inference_result": inference_result,
         "retrieval_method": req.method,
     }

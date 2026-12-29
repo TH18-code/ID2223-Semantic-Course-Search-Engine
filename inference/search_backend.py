@@ -19,7 +19,7 @@ DEFAULT_DB_PATH = os.getenv("DATABASE_PATH", "course_data/databases/course_datab
 VECTOR_DB_PATH = os.getenv("VECTOR_DB_PATH", "course_data/databases/course_vector_database")
 
 # Choose "gemini" for the precomputed Chroma embeddings or "minilm" for the local baseline.
-SEMANTIC_BACKEND: Literal["gemini", "minilm"] = "gemini"
+SEMANTIC_BACKEND: Literal["gemini", "minilm"] = "minilm"
 GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 GEMINI_EMBEDDING_DIMENSION = 748
 

@@ -3,11 +3,13 @@ from typing import List, Optional, Literal
 
 
 class UserQueryConstraints(BaseModel):
-    max_total_credits: Optional[int] = None
+    max_total_credits: Optional[float] = None
     course_level: Optional[str] = None
     course_language: Optional[str] = None
     no_exams: Optional[bool] = None
     project_included: Optional[bool] = None
+    exact_credits: Optional[bool] = None
+    require_all_periods: Optional[bool] = None
 
 
 class UserQuery(BaseModel):
@@ -25,13 +27,16 @@ class Course(BaseModel):
     course_language: str
     no_exams: Optional[bool]
     project_included: Optional[bool]
+    description: Optional[str] = None
+    course_content: Optional[str] = None
+    learning_outcomes: Optional[str] = None
     url: str
 
 
 class StudyPlan(BaseModel):
     rank: int
     title: str
-    explanation: str
+    #explanation: str
     courses: List[Course]
 
 
@@ -46,6 +51,7 @@ class UserFeedbackRequest(BaseModel):
 
 class EvaluationEntryRequest(BaseModel):
     user_query: UserQuery
+    plan_scores: List[float]
     inference_result: InferenceResult
     retrieval_method: Literal["keyword", "semantic", "hybrid"]
 

@@ -159,6 +159,10 @@ footer { margin: 32px auto; text-align: center; color: var(--muted); font-size: 
 .stat-label { color: var(--muted); margin-top: 9px; font-size: 10px; text-align: center; white-space: nowrap; }
 .stat-value { font-variant-numeric: tabular-nums; font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; text-align: center; width: 100%; }
 .metric-chart .hint { margin: 12px 3px 0; }
+.plan-score-panel h2 { font-size: 23px; margin: 0 0 8px; }
+.plan-score-panel .muted { margin-bottom: 16px; }
+.plan-score-table th:first-child, .plan-score-table td:first-child { text-align: left; }
+.plan-score-table tbody th { background: transparent; font-weight: 650; border-top: 1px solid var(--border); }
 .entries-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 15px; }
 .entries-heading .muted { margin: 0; }
 .table-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; }

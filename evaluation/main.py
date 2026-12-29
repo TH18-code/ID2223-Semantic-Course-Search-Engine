@@ -6,7 +6,7 @@ from sqlalchemy.orm import sessionmaker, Session, declarative_base
 from sqlalchemy.sql import func
 from sqlalchemy.exc import SQLAlchemyError
 import os
-from utils import calculate_cvr, list_analysis
+from utils import calculate_cvr, list_analysis, score_analysis, summarize_plan_scores
 from google import genai
 from google.genai import types
 import json
@@ -62,6 +62,7 @@ class Evaluation(Base):
     llm_relevance_score = Column(Float)
     user_feedback = Column(Float)  # +1 = good, -1 = bad
     retrieval_method = Column(Text)
+    plan_scores = Column(JSON, nullable=False)
 
     # Full payloads
     user_query = Column(JSON)
@@ -80,13 +81,27 @@ def get_db():
 
 
 RUBRIC_SYSTEM_INSTRUCTION = """
-Evaluate how relevantly the recommended study plans address the user's learning_goal.
-Assign a score strictly according to this rubric:
-- 0.0: Recommended courses and plan titles have no connection to the user's learning_goal.
-- 0.25: Only tangentially related to the learning_goal, or covers only a minor aspect while ignoring the main subjects requested.
-- 0.5: Covers one part of a multi-part learning_goal (e.g., machine learning only) while completely omitting another core part (e.g., robotics), or explanations do not match the courses.
-- 0.75: All plans address the core topics in learning_goal, though lower-ranked plans are less balanced or explanations are slightly generic.
-- 1.0: Every plan directly and accurately addresses all aspects of learning_goal, explanations clearly justify the course selection, and Rank 1 is the strongest overall match.
+Evaluate how relevantly the recommended study plans address the user's `learning_goal`.
+
+Consider all recommended study plans collectively, evaluating their individual course relevance, coverage of requested topics, and consistency across plans.
+
+Assign a single score strictly according to this rubric:
+
+- **0.0:** None of the recommended study plans meaningfully address the learning goal.
+- **0.25:** Most recommended plans are only tangentially related to the learning goal or address minor aspects while ignoring the main requested topics.
+- **0.5:** The recommended plans partially address the learning goal, but significant core topics are missing, or there is a substantial mixture of relevant and irrelevant recommendations.
+- **0.75:** Most recommended plans directly address the core topics of the learning goal, with only minor omissions or irrelevant courses.
+- **1.0:** All recommended plans directly and comprehensively address the learning goal, with no significant omissions or irrelevant courses.
+
+Evaluation rules:
+- Treat each study plan as an alternative recommendation, not as part of one larger study plan.
+- Consider all recommended plans equally.
+- Evaluate the actual courses rather than the generated plan titles or explanations.
+- Ignore retrieval scores, retrieval methods and ranking positions.
+- Ignore course constraints, as these are evaluated separately.
+- Do not assume course content beyond the provided information.
+
+Return only a single numerical score from {0.0, 0.25, 0.5, 0.75, 1.0}.
 """.strip()
 
 
@@ -161,8 +176,17 @@ def automated_eval(payload: EvaluationEntryRequest, db: Session = Depends(get_db
                     {
                         "rank": p.rank,
                         "title": p.title,
-                        "explanation": p.explanation,
-                        "courses": [{"code": c.code, "name": c.name} for c in p.courses],
+                        #"explanation": p.explanation,
+                        "courses": [
+                            {
+                                "code": c.code,
+                                "name": c.name,
+                                "description": c.description or "",
+                                "course_content": c.course_content or "",
+                                "learning_outcomes": c.learning_outcomes or "",
+                            }
+                            for c in p.courses
+                        ],
                     }
                     for p in payload.inference_result.plans
                 ],
@@ -170,6 +194,7 @@ def automated_eval(payload: EvaluationEntryRequest, db: Session = Depends(get_db
             indent=2,
         )
 
+        relevance_score = None
         if gemini_enabled:
             try:
                 response = gemini_client.models.generate_content(
@@ -192,6 +217,7 @@ def automated_eval(payload: EvaluationEntryRequest, db: Session = Depends(get_db
             cvr = cvr,
             llm_relevance_score = relevance_score,
             retrieval_method = payload.retrieval_method,
+            plan_scores = payload.plan_scores,
             user_query = payload.user_query.model_dump(),
             inference_result = payload.inference_result.model_dump(),
         )
@@ -242,8 +268,11 @@ def get_eval_entries(amount: int = 10, retrieval_method: str = "any", db: Sessio
         cvr_lst = []
         llm_relevance_score_lst = []
         user_feedback_lst = []
+        plan_scores_lst = []
 
         for entry in entries:
+            plan_scores = entry.plan_scores
+            plan_summary = summarize_plan_scores(plan_scores)
             result.append({
                 "id":                   entry.id,
                 "created_at":           entry.created_at,
@@ -251,10 +280,15 @@ def get_eval_entries(amount: int = 10, retrieval_method: str = "any", db: Sessio
                 "cvr":                  entry.cvr,
                 "llm_relevance_score":  entry.llm_relevance_score,
                 "user_feedback":        entry.user_feedback,
+                "plan_scores":          plan_scores,
+                "plan_score_min":       plan_summary["min"],
+                "plan_score_max":       plan_summary["max"],
+                "plan_score_mean":      plan_summary["mean"],
             })
             cvr_lst.append(entry.cvr)
             llm_relevance_score_lst.append(entry.llm_relevance_score)
             user_feedback_lst.append(entry.user_feedback)
+            plan_scores_lst.append(plan_scores)
 
         return {
             "status":   "success",
@@ -264,6 +298,7 @@ def get_eval_entries(amount: int = 10, retrieval_method: str = "any", db: Sessio
             "cvr":                  list_analysis(cvr_lst),
             "llm_relevance_score":  list_analysis(llm_relevance_score_lst),
             "user_feedback":        list_analysis(user_feedback_lst),
+            "plan_score_stats":     score_analysis(plan_scores_lst),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch CVR entries: {str(e)}")

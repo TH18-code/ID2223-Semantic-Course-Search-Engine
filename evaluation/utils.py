@@ -1,51 +1,102 @@
-from schemas import UserQuery, InferenceResult
+import math
+from schemas import UserQuery, InferenceResult, StudyPlan
 from statistics import mean, stdev
+
+
+def _normalized(value: str | None) -> str:
+    return (value or "").strip().lower()
+
+
+def _plan_credits(plan: StudyPlan) -> float:
+    return sum(course.credits for course in plan.courses)
+
+
+def _plan_periods(plan: StudyPlan) -> set[int]:
+    covered: set[int] = set()
+    for course in plan.courses:
+        covered.update(course.periods)
+    return covered
 
 
 def calculate_cvr(
     user_query: UserQuery,
     inference_result: InferenceResult,
-) -> float:
+) -> float | None:
     """
     Constraint Violation Rate: ratio of violated user constraints across suggested study plans.
+    Returns None when no plans were returned.
     """
-    con = user_query.constraints
     plans = inference_result.plans
+    if not plans:
+        return None
 
-    if not con or not plans:
-        return 0.0
-
+    con = user_query.constraints
+    requested_periods = set(user_query.periods or [])
     num_of_constraints, constraints_violated = 0, 0
 
-    # 1. Max total credits per plan
-    if con.max_total_credits is not None:
-        if any(sum(c.credits for c in p.courses) > con.max_total_credits for p in plans):
-            constraints_violated += 1
-        num_of_constraints += 1
+    if con is not None:
+        # 1. Credit budget: exact match or maximum
+        if con.max_total_credits is not None:
+            budget = float(con.max_total_credits)
+            if con.exact_credits:
+                violated = any(
+                    not math.isclose(_plan_credits(plan), budget, abs_tol=1e-6)
+                    for plan in plans
+                )
+            else:
+                violated = any(_plan_credits(plan) > budget for plan in plans)
+            if violated:
+                constraints_violated += 1
+            num_of_constraints += 1
 
-    # 2. Course language
-    if con.course_language is not None:
-        language = con.course_language.strip().lower()
-        allowed_languages = {"english", "swedish"} if language == "both" else {language}
-        if any(c.course_language.strip().lower() not in allowed_languages for p in plans for c in p.courses):
-            constraints_violated += 1
-        num_of_constraints += 1
+        # 2. Course language
+        if con.course_language is not None:
+            language = _normalized(con.course_language)
+            allowed_languages = {"english", "swedish"} if language == "both" else {language}
+            if any(
+                _normalized(course.course_language) not in allowed_languages
+                for plan in plans
+                for course in plan.courses
+            ):
+                constraints_violated += 1
+            num_of_constraints += 1
 
-    # 3. Course level
-    if con.course_level is not None:
-        if any(c.course_level != con.course_level for p in plans for c in p.courses):
-            constraints_violated += 1
-        num_of_constraints += 1
+        # 3. Course level
+        if con.course_level is not None:
+            requested_level = _normalized(con.course_level)
+            if any(
+                _normalized(course.course_level) != requested_level
+                for plan in plans
+                for course in plan.courses
+            ):
+                constraints_violated += 1
+            num_of_constraints += 1
 
-    # 4. No exams (fixed field name: no_exams)
-    if con.no_exams:
-        if any(not c.no_exams for p in plans for c in p.courses):
-            constraints_violated += 1
-        num_of_constraints += 1
+        # 4. No exams (only evaluated when true)
+        if con.no_exams:
+            if any(not course.no_exams for plan in plans for course in plan.courses):
+                constraints_violated += 1
+            num_of_constraints += 1
 
-    # 5. Project included
-    if con.project_included:
-        if any(not c.project_included for p in plans for c in p.courses):
+        # 5. Project included (only evaluated when true)
+        if con.project_included:
+            if any(not course.project_included for plan in plans for course in plan.courses):
+                constraints_violated += 1
+            num_of_constraints += 1
+
+        # 6. Cover all selected periods
+        if con.require_all_periods and requested_periods:
+            if any(_plan_periods(plan) != requested_periods for plan in plans):
+                constraints_violated += 1
+            num_of_constraints += 1
+
+    # 7. Requested study periods
+    if requested_periods:
+        if any(
+            (not course.periods) or (not set(course.periods).issubset(requested_periods))
+            for plan in plans
+            for course in plan.courses
+        ):
             constraints_violated += 1
         num_of_constraints += 1
 
@@ -73,3 +124,52 @@ def list_analysis(data_list: list[float]) -> dict[str, float | None]:
         "mean":     mean(cleaned_list),
         "std":      stdev(cleaned_list) if len(cleaned_list) > 1 else 0.0,
     }
+
+
+def _empty_score_summary() -> dict[str, float | None]:
+    return {
+        "min": None,
+        "max": None,
+        "mean": None,
+    }
+
+
+def summarize_plan_scores(scores: list[float]) -> dict[str, float | None]:
+    """
+    Min, max, and mean of the plan scores for a single evaluation entry.
+    """
+    if not scores:
+        return _empty_score_summary()
+
+    return {
+        "min": min(scores),
+        "max": max(scores),
+        "mean": mean(scores),
+    }
+
+
+def score_analysis(plan_score_lists: list[list[float]]) -> dict[str, dict[str, float | None]]:
+    """
+    For each entry, compute min/max/mean of its plan scores, then take min/max/mean
+    of those per-entry values across all fetched entries.
+
+    Result keys:
+      min  -> stats of per-entry minima   (min-min, min-max, min-mean)
+      max  -> stats of per-entry maxima   (max-min, max-max, max-mean)
+      mean -> stats of per-entry means    (mean-min, mean-max, mean-mean)
+    """
+    summaries = [summarize_plan_scores(scores) for scores in plan_score_lists]
+    result: dict[str, dict[str, float | None]] = {}
+
+    for key in ("min", "max", "mean"):
+        values = [summary[key] for summary in summaries if summary[key] is not None]
+        if not values:
+            result[key] = _empty_score_summary()
+        else:
+            result[key] = {
+                "min": min(values),
+                "max": max(values),
+                "mean": mean(values),
+            }
+
+    return result
