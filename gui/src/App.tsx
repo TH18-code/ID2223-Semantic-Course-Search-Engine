@@ -7,7 +7,7 @@ const SEARCH_HEALTH_URL = 'http://localhost:81/health'
 const FEEDBACK_URL = 'http://localhost:8000/user_feedback'
 const EVAL_URL = 'http://localhost:8000/evaluation_entries'
 const STATUS_URL = 'http://localhost:8000/status'
-const STEPS = ['Learning goals', 'Study periods', 'Preferences']
+const STEPS = ['Learning goals', 'Study period', 'Preferences']
 const MAX_LENGTH = 500
 
 export type Period = 1 | 2 | 3 | 4
@@ -128,6 +128,11 @@ async function postJson(
       const body: unknown = await response.json()
       if (isRecord(body) && typeof body.message === 'string') detail = body.message
       else if (isRecord(body) && typeof body.error === 'string') detail = body.error
+      else if (isRecord(body) && typeof body.detail === 'string') detail = body.detail
+      else if (isRecord(body) && Array.isArray(body.detail)) {
+        const first = body.detail.find(item => isRecord(item) && typeof item.msg === 'string')
+        if (isRecord(first) && typeof first.msg === 'string') detail = first.msg.replace(/^Value error, /i, '')
+      }
     } catch { /* An error response need not contain JSON. */ }
     throw new Error(detail || `Request failed (HTTP ${response.status}).`)
   }
@@ -218,12 +223,22 @@ function App() {
     setError('')
   }
 
-  function togglePeriod(period: Period) {
+  function selectPeriod(period: Period) {
+    setForm(previous => ({ ...previous, periods: [period] }))
+    setError('')
+  }
+
+  function englishRequired(level: CourseLevel) {
+    return level !== 'basic'
+  }
+
+  function updateLevel(level: CourseLevel) {
     setForm(previous => ({
       ...previous,
-      periods: previous.periods.includes(period)
-        ? previous.periods.filter(p => p !== period)
-        : [...previous.periods, period].sort((a, b) => a - b),
+      course_level: level,
+      course_language: englishRequired(level) && previous.course_language === 'swedish'
+        ? 'english'
+        : previous.course_language,
     }))
     setError('')
   }
@@ -233,13 +248,16 @@ function App() {
       return 'Describe what you want to learn using 1–500 characters.'
     }
     if (index === 1) {
-      if (form.periods.length === 0) return 'Select at least one study period.'
+      if (form.periods.length !== 1) return 'Select one study period.'
     }
     if (index === 2) {
       if (form.max_total_credits !== '' && (!Number.isFinite(Number(form.max_total_credits)) || Number(form.max_total_credits) <= 0)) {
         return 'Enter a positive maximum number of credits or leave the field empty.'
       }
       if (form.course_language === '') return 'Select a course language.'
+      if (englishRequired(form.course_level) && form.course_language === 'swedish') {
+        return 'Advanced-level courses at KTH are taught in English. Allow English or both languages.'
+      }
     }
     return ''
   }
@@ -271,7 +289,7 @@ function App() {
         no_exams: form.no_exams,
         project_included: form.project_included,
         exact_credits: form.max_total_credits !== '' && form.exact_credits,
-        require_all_periods: form.require_all_periods,
+        require_all_periods: false,
       },
       method: form.retrieval_method,
       top_k: 5,
@@ -304,7 +322,7 @@ function App() {
 
   async function sendFeedback(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!result?.query_id || !feedback || loading || feedbackLoading || feedbackSent) return
+    if (!result?.query_id || !result.plans.length || !feedback || loading || feedbackLoading || feedbackSent) return
     setFeedbackError('')
     setFeedbackLoading(true)
     try {
@@ -377,19 +395,19 @@ function App() {
             )}
             {step === 1 && (
               <>
-                <h2>Choose your study periods</h2>
-                <p className="muted">Select all periods in which you would like to take courses.</p>
+                <h2>Choose your study period</h2>
+                <p className="muted">Select the period in which you would like to take courses.</p>
                 <fieldset>
-                  <legend>Study periods <span className="required">*</span></legend>
+                  <legend>Study period <span className="required">*</span></legend>
                   <div className="period-grid">
                     {PERIODS.map(period => (
                       <label key={period} className={`choice ${form.periods.includes(period) ? 'selected' : ''}`}>
-                        <input type="checkbox" checked={form.periods.includes(period)} onChange={() => togglePeriod(period)} />
+                        <input type="radio" name="study-period" checked={form.periods.includes(period)} onChange={() => selectPeriod(period)} />
                         <span>Period {period}</span>
                       </label>
                     ))}
                   </div>
-                  <p className="hint">Select at least one period.</p>
+                  <p className="hint">Select one period.</p>
                 </fieldset>
               </>
             )}
@@ -406,7 +424,7 @@ function App() {
                       onChange={event => update('max_total_credits', event.target.value)} />
                     <span>credits</span>
                   </div>
-                  <p className="hint" id="credits-hint">Maximum combined credits across all selected periods. Leave blank for no limit.</p>
+                  <p className="hint" id="credits-hint">Maximum combined credits for the selected period. Leave blank for no limit.</p>
                   <label className="choice requirement-choice">
                     <input type="checkbox" checked={form.max_total_credits !== '' && form.exact_credits}
                       disabled={loading || form.max_total_credits === ''}
@@ -417,9 +435,11 @@ function App() {
                 <fieldset className="preference-field" disabled={loading}>
                   <legend>Course language <span className="required">*</span></legend>
                   <div className="language-grid">
-                    <label className="choice">
+                    <label className={`choice ${englishRequired(form.course_level) ? 'disabled' : ''}`}>
                       <input type="radio" name="course-language" value="swedish" required
-                        checked={form.course_language === 'swedish'} onChange={() => update('course_language', 'swedish')} />
+                        checked={form.course_language === 'swedish'}
+                        disabled={englishRequired(form.course_level)}
+                        onChange={() => update('course_language', 'swedish')} />
                       <span>Swedish</span>
                     </label>
                     <label className="choice">
@@ -440,12 +460,12 @@ function App() {
                     {COURSE_LEVELS.map(([value, label]) => (
                       <label key={value} className="choice">
                         <input type="radio" name="course-level" value={value}
-                          checked={form.course_level === value} onChange={() => update('course_level', value)} />
+                          checked={form.course_level === value} onChange={() => updateLevel(value)} />
                         <span>{label}</span>
                       </label>
                     ))}
                   </div>
-                  <p className="hint">Choose Both to send no course-level restriction.</p>
+                  <p className="hint">Choose Both to send no course-level restriction. Advanced and Both require English, because most advanced KTH courses are taught in English.</p>
                 </fieldset>
                 <div className="preference-field">
                   <label htmlFor="retrieval-method">Retrieval method</label>
@@ -457,11 +477,6 @@ function App() {
                 <fieldset className="preference-field" disabled={loading}>
                   <legend>Course requirements</legend>
                   <div className="requirement-grid">
-                    <label className="choice requirement-choice">
-                      <input type="checkbox" checked={form.require_all_periods}
-                        onChange={event => update('require_all_periods', event.target.checked)} />
-                      <span>Cover all selected periods <small>Require the plan to include courses covering every selected period.</small></span>
-                    </label>
                     <label className="choice requirement-choice">
                       <input type="checkbox" checked={form.no_exams}
                         onChange={event => update('no_exams', event.target.checked)} />
@@ -540,32 +555,34 @@ function App() {
               )
             })}
           </div>
-          <section className="panel feedback-panel" aria-labelledby="feedback-title">
-            {!result.query_id ? (
-              <div><h2 id="feedback-title">Feedback unavailable</h2><p className="muted">The search API did not return a query ID. Feedback cannot be linked to this recommendation.</p></div>
-            ) : feedbackSent ? (
-              <div className="feedback-success" role="status"><span aria-hidden="true">✓</span><div><h2 id="feedback-title">Feedback sent</h2><p>Thank you for helping us improve course recommendations.</p></div></div>
-            ) : (
-              <form onSubmit={sendFeedback} aria-busy={feedbackLoading}>
-                <h2 id="feedback-title">Were these recommendations helpful?</h2>
-                <p className="muted">Your feedback helps us improve future study plans.</p>
-                <fieldset>
-                  <legend className="sr-only">Rate this response</legend>
-                  <div className="rating-options">
-                    {RATINGS.map(([value, label]) => (
-                      <label key={value} className={`choice ${feedback === value ? 'selected' : ''}`}>
-                        <input type="radio" name="rating" value={value} checked={feedback === value} disabled={feedbackLoading || loading}
-                          onChange={() => { setFeedback(value); setFeedbackError('') }} />
-                        <span>{label}</span>
-                      </label>
-                    ))}
-                  </div>
-                </fieldset>
-                {feedbackError && <p className="error" role="alert">{feedbackError}</p>}
-                <button className="button primary" disabled={!feedback || feedbackLoading || loading} type="submit">{feedbackLoading ? 'Sending…' : 'Send feedback'}</button>
-              </form>
-            )}
-          </section>
+          {result.plans.length > 0 && (
+            <section className="panel feedback-panel" aria-labelledby="feedback-title">
+              {!result.query_id ? (
+                <div><h2 id="feedback-title">Feedback unavailable</h2><p className="muted">The search API did not return a query ID. Feedback cannot be linked to this recommendation.</p></div>
+              ) : feedbackSent ? (
+                <div className="feedback-success" role="status"><span aria-hidden="true">✓</span><div><h2 id="feedback-title">Feedback sent</h2><p>Thank you for helping us improve course recommendations.</p></div></div>
+              ) : (
+                <form onSubmit={sendFeedback} aria-busy={feedbackLoading}>
+                  <h2 id="feedback-title">Were these recommendations helpful?</h2>
+                  <p className="muted">Your feedback helps us improve future study plans.</p>
+                  <fieldset>
+                    <legend className="sr-only">Rate this response</legend>
+                    <div className="rating-options">
+                      {RATINGS.map(([value, label]) => (
+                        <label key={value} className={`choice ${feedback === value ? 'selected' : ''}`}>
+                          <input type="radio" name="rating" value={value} checked={feedback === value} disabled={feedbackLoading || loading}
+                            onChange={() => { setFeedback(value); setFeedbackError('') }} />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                  {feedbackError && <p className="error" role="alert">{feedbackError}</p>}
+                  <button className="button primary" disabled={!feedback || feedbackLoading || loading} type="submit">{feedbackLoading ? 'Sending…' : 'Send feedback'}</button>
+                </form>
+              )}
+            </section>
+          )}
         </section>
       )}
       <footer>Course Planner · AI-assisted recommendations. Verify course details and eligibility before applying.</footer>

@@ -53,7 +53,9 @@ fieldset { padding: 0; border: 0; margin: 0 0 22px; min-width: 0; }
 .choice { display: flex; align-items: center; justify-content: flex-start; gap: 9px; border: 1px solid #cbd6e1; border-radius: 9px; padding: 13px; margin: 0; cursor: pointer; background: #fff; color: #253a4e; }
 .choice:hover { border-color: #739bbc; }
 .choice.selected, .choice:has(input:checked) { background: #edf5fc; border-color: #3977a9; color: #17456d; }
+.choice.disabled, .choice:has(input:disabled) { opacity: .55; cursor: not-allowed; }
 .choice input { margin: 0; width: 17px; height: 17px; flex-shrink: 0; accent-color: var(--primary); cursor: pointer; }
+.choice input:disabled { cursor: not-allowed; }
 .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; line-height: 1.5; }
 .credit-input { display: flex; align-items: center; gap: 10px; max-width: 230px; }
 .credit-input span { color: var(--muted); font-size: 13px; }

@@ -14,7 +14,7 @@ BASE_CONSTRAINTS = {
     "semester": "Spring 2027",
     "language": "English",
     "course_level": "Second cycle",
-    "periods": [3, 4],
+    "periods": [3],
     "credit_budget": 15.0,
     "exact_credits": True,
     "require_all_periods": False,

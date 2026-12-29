@@ -139,6 +139,14 @@ def user_feedback(payload: UserFeedbackRequest, db: Session = Depends(get_db)):
                 detail=f"Evaluation entry with id {payload.id} not found"
             )
 
+        stored_result = existing_entry.inference_result or {}
+        stored_plans = stored_result.get("plans") if isinstance(stored_result, dict) else None
+        if not stored_plans:
+            raise HTTPException(
+                status_code=400,
+                detail="Feedback is only accepted for queries that returned study plans",
+            )
+
         existing_entry.user_feedback = float(payload.user_feedback)
         db.commit()
         db.refresh(existing_entry)
@@ -167,6 +175,11 @@ def automated_eval(payload: EvaluationEntryRequest, db: Session = Depends(get_db
     evaluation here should be fine.
     """
     try:
+        if not payload.inference_result.plans:
+            raise HTTPException(
+                status_code=400,
+                detail="Evaluation is only performed when at least one study plan is returned",
+            )
 
         # LLM Based Relevance Score
         eval_input = json.dumps(

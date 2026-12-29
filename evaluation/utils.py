@@ -1,6 +1,19 @@
 import math
-from schemas import UserQuery, InferenceResult, StudyPlan
+import re
+from schemas import UserQuery, InferenceResult, StudyPlan, Course
 from statistics import mean, stdev
+
+_PROJECT_KEEP_RE = re.compile(
+    r"project management|management of projects|project-based|projektledning|map projection",
+    re.IGNORECASE,
+)
+_PROJECT_TOKEN_RE = re.compile(r"\b(project|projekt|projects)\b", re.IGNORECASE)
+_THESIS_NAME_RE = re.compile(
+    r"degree project|degree projekt|examensarbete|\bthesis\b",
+    re.IGNORECASE,
+)
+_PHD_LEVELS = {"phd", "third cycle"}
+_ADVANCED_LEVELS = {"advanced", "second cycle"}
 
 
 def _normalized(value: str | None) -> str:
@@ -16,6 +29,27 @@ def _plan_periods(plan: StudyPlan) -> set[int]:
     for course in plan.courses:
         covered.update(course.periods)
     return covered
+
+
+def _is_thesis_course(course: Course) -> bool:
+    if (course.code or "").strip().upper().endswith("X"):
+        return True
+    return bool(_THESIS_NAME_RE.search(course.name or ""))
+
+
+def _is_project_course(course: Course) -> bool:
+    name = course.name or ""
+    if _PROJECT_KEEP_RE.search(name):
+        return False
+    return bool(_PROJECT_TOKEN_RE.search(name))
+
+
+def _is_phd_course(course: Course) -> bool:
+    return _normalized(course.course_level) in _PHD_LEVELS
+
+
+def _is_advanced_course(course: Course) -> bool:
+    return _normalized(course.course_level) in _ADVANCED_LEVELS
 
 
 def calculate_cvr(
@@ -90,7 +124,24 @@ def calculate_cvr(
                 constraints_violated += 1
             num_of_constraints += 1
 
-    # 7. Requested study periods
+        # 7. Swedish-only search is limited to basic-level courses
+        language = _normalized(con.course_language)
+        requested_level = _normalized(con.course_level)
+        if language == "swedish":
+            if requested_level in _ADVANCED_LEVELS | {"both"} or any(
+                _is_advanced_course(course) or _is_phd_course(course)
+                for plan in plans
+                for course in plan.courses
+            ):
+                constraints_violated += 1
+            num_of_constraints += 1
+
+    # 8. Exactly one requested study period
+    if len(requested_periods) != 1:
+        constraints_violated += 1
+    num_of_constraints += 1
+
+    # 9. Requested study periods
     if requested_periods:
         if any(
             (not course.periods) or (not set(course.periods).issubset(requested_periods))
@@ -99,6 +150,20 @@ def calculate_cvr(
         ):
             constraints_violated += 1
         num_of_constraints += 1
+
+    # 10. Plans contain one or two courses
+    if any(len(plan.courses) not in {1, 2} for plan in plans):
+        constraints_violated += 1
+    num_of_constraints += 1
+
+    # 11. Exclude PhD, thesis, and dedicated project courses
+    if any(
+        _is_phd_course(course) or _is_thesis_course(course) or _is_project_course(course)
+        for plan in plans
+        for course in plan.courses
+    ):
+        constraints_violated += 1
+    num_of_constraints += 1
 
     return (constraints_violated / num_of_constraints) if num_of_constraints > 0 else 0.0
 

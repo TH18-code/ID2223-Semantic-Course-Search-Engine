@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -22,6 +23,22 @@ VECTOR_DB_PATH = os.getenv("VECTOR_DB_PATH", "course_data/databases/course_vecto
 SEMANTIC_BACKEND: Literal["gemini", "minilm"] = "minilm"
 GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 GEMINI_EMBEDDING_DIMENSION = 748
+
+# Drop plans whose combined retrieval score is below these method-specific floors.
+MIN_PLAN_SCORE: dict[SearchMethod, float] = {
+    "semantic": 0.35,
+    "keyword": 0.12,
+}
+
+_PROJECT_KEEP_RE = re.compile(
+    r"project management|management of projects|project-based|projektledning|map projection",
+    re.IGNORECASE,
+)
+_PROJECT_TOKEN_RE = re.compile(r"\b(project|projekt|projects)\b", re.IGNORECASE)
+_THESIS_NAME_RE = re.compile(
+    r"degree project|degree projekt|examensarbete|\bthesis\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_periods(raw: Any) -> list[int]:
@@ -56,6 +73,31 @@ def _safe_school_match(department: str | None, school_prefix: str | None) -> boo
         return True
     dept = (department or "").strip()
     return dept == school_prefix or dept.startswith(f"{school_prefix}/")
+
+
+def is_thesis_course(code: str | None, name: str | None) -> bool:
+    """KTH degree-project codes end with X; names also mark thesis courses."""
+    if (code or "").strip().upper().endswith("X"):
+        return True
+    return bool(_THESIS_NAME_RE.search(name or ""))
+
+
+def is_project_course(name: str | None) -> bool:
+    """True for dedicated project courses, excluding project-management subjects."""
+    text = name or ""
+    if _PROJECT_KEEP_RE.search(text):
+        return False
+    return bool(_PROJECT_TOKEN_RE.search(text))
+
+
+def is_excluded_course(course: dict[str, Any]) -> bool:
+    level = (course.get("course_level") or "").strip().lower()
+    if level == "third cycle":
+        return True
+    if is_thesis_course(course.get("code"), course.get("name")):
+        return True
+    return is_project_course(course.get("name"))
+
 
 class CourseSearchEngine:
     def __init__(
@@ -267,6 +309,8 @@ class CourseSearchEngine:
             course = self.courses[self.code_to_idx[off["code"]]]
             if course.get("is_discontinued"):
                 continue
+            if is_excluded_course(course):
+                continue
             if course_level and (course.get("course_level") or "").strip().lower() != course_level.strip().lower():
                 continue
             if school_prefix and not _safe_school_match(course.get("department"), school_prefix):
@@ -275,7 +319,8 @@ class CourseSearchEngine:
             credits = course.get("credits")
             if credits is None or credits <= 0:
                 continue
-            if max_single_credits is not None and credits >= float(max_single_credits):
+            # Allow a course whose credits equal the budget so a single 7.5 hp course can be returned.
+            if max_single_credits is not None and credits > float(max_single_credits) + 1e-6:
                 continue
             if no_exams_req is True and course.get("no_exams") is not True:
                 continue
@@ -383,23 +428,79 @@ class CourseSearchEngine:
         exact_credits = bool(constraints.get("exact_credits", True))
         allowed_periods = set(constraints.get("periods") or [])
         require_all_periods = bool(constraints.get("require_all_periods", False))
+        min_plan_score = MIN_PLAN_SCORE[method]
 
-        raw_plans: list[tuple[float, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], float, float]] = []
+        def _fits_budget(total_cr: float) -> bool:
+            if credit_budget is None:
+                return True
+            budget = float(credit_budget)
+            if exact_credits:
+                return math.isclose(total_cr, budget, abs_tol=1e-6)
+            return total_cr <= budget + 1e-6
+
+        def _covers_required_periods(periods: set[int]) -> bool:
+            if require_all_periods and allowed_periods:
+                return periods == allowed_periods
+            return True
+
+        def _fmt(c: dict[str, Any], o: dict[str, Any], sc: float) -> dict[str, Any]:
+            return {
+                "code": c["code"],
+                "name": c["name"],
+                "no_exams": c.get("no_exams"),
+                "project_included": c.get("project_included"),
+                "credits": c["credits"],
+                "department": c["department"],
+                "course_level": c["course_level"],
+                "language": o["course_language"],
+                "semester": o["semester"],
+                "periods": o["periods"],
+                "period_details": o["period_details"],
+                "campus": o["campus"],
+                "prerequisites": c.get("prerequisites") or "",
+                "recommended_prerequisites": c.get("recommended_prerequisites") or "",
+                "eligibility": c.get("eligibility") or "",
+                "is_being_discontinued": bool(c.get("is_being_discontinued")),
+                "url": c["url"],
+                "schedule_url": o.get("schedule_url") or "",
+                "description": c.get("description") or "",
+                "course_content": c.get("course_content") or "",
+                "learning_outcomes": c.get("learning_outcomes") or "",
+                "score": round(float(sc), 4),
+            }
+
+        # Each raw plan is (score, formatted courses, total credits, covered periods, sort codes).
+        raw_plans: list[tuple[float, list[dict[str, Any]], float, list[int], tuple[str, ...]]] = []
+
+        # Single-course plans: keep every unique course in a matching credit bucket.
+        for i, (cr1, p1) in enumerate(bucket_keys):
+            if not _fits_budget(cr1) or not _covers_required_periods(set(p1)):
+                continue
+            items = sorted(buckets[bucket_keys[i]].values(), key=lambda x: (-x[0], x[1]["code"]))
+            for s1, c1, o1 in items:
+                if s1 < min_plan_score:
+                    continue
+                raw_plans.append(
+                    (
+                        float(s1),
+                        [_fmt(c1, o1, s1)],
+                        round(float(c1["credits"]), 2),
+                        sorted(set(o1["periods"])),
+                        (c1["code"],),
+                    )
+                )
+
         for i in range(len(bucket_keys)):
             cr1, p1 = bucket_keys[i]
             items1 = trimmed[i]
             for j in range(i, len(bucket_keys)):
                 cr2, p2 = bucket_keys[j]
                 total_cr = cr1 + cr2
-                if credit_budget is not None:
-                    budget = float(credit_budget)
-                    if exact_credits and not math.isclose(total_cr, budget, abs_tol=1e-6):
-                        continue
-                    if not exact_credits and total_cr > budget + 1e-6:
-                        continue
-                if require_all_periods and allowed_periods:
-                    if (set(p1) | set(p2)) != allowed_periods:
-                        continue
+                if not _fits_budget(total_cr):
+                    continue
+                covered = set(p1) | set(p2)
+                if not _covers_required_periods(covered):
+                    continue
 
                 items2 = trimmed[j]
                 for a_idx, (s1, c1, o1) in enumerate(items1):
@@ -409,55 +510,39 @@ class CourseSearchEngine:
                         if c1["code"] == c2["code"]:
                             continue
                         plan_score = (s1 + s2) / 2.0
-                        raw_plans.append((plan_score, c1, o1, c2, o2, s1, s2))
+                        if plan_score < min_plan_score:
+                            continue
+                        if c1["code"] > c2["code"]:
+                            left_c, left_o, left_s = c2, o2, s2
+                            right_c, right_o, right_s = c1, o1, s1
+                        else:
+                            left_c, left_o, left_s = c1, o1, s1
+                            right_c, right_o, right_s = c2, o2, s2
+                        raw_plans.append(
+                            (
+                                float(plan_score),
+                                [_fmt(left_c, left_o, left_s), _fmt(right_c, right_o, right_s)],
+                                round(float(left_c["credits"] + right_c["credits"]), 2),
+                                sorted(set(left_o["periods"]) | set(right_o["periods"])),
+                                (left_c["code"], right_c["code"]),
+                            )
+                        )
 
-        raw_plans.sort(key=lambda x: (-x[0], min(x[1]["code"], x[3]["code"]), max(x[1]["code"], x[3]["code"])))
+        raw_plans.sort(key=lambda x: (-x[0], x[4]))
 
-        seen_pairs: set[tuple[str, str]] = set()
+        seen_plans: set[tuple[str, ...]] = set()
         plans: list[dict[str, Any]] = []
-        for plan_score, c1, o1, c2, o2, s1, s2 in raw_plans:
-            pair_key = tuple(sorted((c1["code"], c2["code"])))
-            if pair_key in seen_pairs:
+        for plan_score, courses, total_credits, covered_periods, plan_key in raw_plans:
+            if plan_key in seen_plans:
                 continue
-            seen_pairs.add(pair_key)
-
-            # 固定輸出順序，讓同一組課在不同方法中長相一致
-            if c1["code"] > c2["code"]:
-                c1, o1, s1, c2, o2, s2 = c2, o2, s2, c1, o1, s1
-
-            def _fmt(c: dict[str, Any], o: dict[str, Any], sc: float) -> dict[str, Any]:
-                return {
-                    "code": c["code"],
-                    "name": c["name"],
-                    "no_exams": c.get("no_exams"),
-                    "project_included": c.get("project_included"),
-                    "credits": c["credits"],
-                    "department": c["department"],
-                    "course_level": c["course_level"],
-                    "language": o["course_language"],
-                    "semester": o["semester"],
-                    "periods": o["periods"],
-                    "period_details": o["period_details"],
-                    "campus": o["campus"],
-                    "prerequisites": c.get("prerequisites") or "",
-                    "recommended_prerequisites": c.get("recommended_prerequisites") or "",
-                    "eligibility": c.get("eligibility") or "",
-                    "is_being_discontinued": bool(c.get("is_being_discontinued")),
-                    "url": c["url"],
-                    "schedule_url": o.get("schedule_url") or "",
-                    "description": c.get("description") or "",
-                    "course_content": c.get("course_content") or "",
-                    "learning_outcomes": c.get("learning_outcomes") or "",
-                    "score": round(float(sc), 4),
-                }
-
+            seen_plans.add(plan_key)
             plans.append(
                 {
                     "rank": len(plans) + 1,
                     "plan_score": round(float(plan_score), 4),
-                    "total_credits": round(float(c1["credits"] + c2["credits"]), 2),
-                    "covered_periods": sorted(set(o1["periods"]) | set(o2["periods"])),
-                    "courses": [_fmt(c1, o1, s1), _fmt(c2, o2, s2)],
+                    "total_credits": total_credits,
+                    "covered_periods": covered_periods,
+                    "courses": courses,
                 }
             )
             if len(plans) >= top_k:
