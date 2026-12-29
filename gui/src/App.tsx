@@ -12,7 +12,7 @@ const MAX_LENGTH = 500
 
 export type Period = 1 | 2 | 3 | 4
 export type Rating = 'good' | 'bad'
-export type Language = 'swedish' | 'english'
+export type Language = 'swedish' | 'english' | 'both'
 export type CourseLevel = 'basic' | 'advanced' | 'both'
 export type RetrievalMethod = 'keyword' | 'semantic'
 type HistoricalMethod = RetrievalMethod | 'hybrid'
@@ -239,7 +239,7 @@ function App() {
       if (form.max_total_credits !== '' && (!Number.isFinite(Number(form.max_total_credits)) || Number(form.max_total_credits) <= 0)) {
         return 'Enter a positive maximum number of credits or leave the field empty.'
       }
-      if (form.course_language !== 'swedish' && form.course_language !== 'english') return 'Select a course language.'
+      if (form.course_language === '') return 'Select a course language.'
     }
     return ''
   }
@@ -427,6 +427,11 @@ function App() {
                         checked={form.course_language === 'english'} onChange={() => update('course_language', 'english')} />
                       <span>English</span>
                     </label>
+                    <label className="choice">
+                      <input type="radio" name="course-language" value="both" required
+                        checked={form.course_language === 'both'} onChange={() => update('course_language', 'both')} />
+                      <span>Both</span>
+                    </label>
                   </div>
                 </fieldset>
                 <fieldset className="preference-field" disabled={loading}>
@@ -571,6 +576,8 @@ function App() {
 export default App
 
 type MetricSummary = { min: number | null; max: number | null; mean: number | null; std: number | null }
+type ScoreSummary = { min: number | null; max: number | null; mean: number | null }
+type PlanScoreStats = { min: ScoreSummary; max: ScoreSummary; mean: ScoreSummary }
 
 interface EvalEntry {
   id: number
@@ -579,6 +586,10 @@ interface EvalEntry {
   cvr: number | null
   llm_relevance_score: number | null
   user_feedback: number | string | null
+  plan_scores: number[]
+  plan_score_min: number | null
+  plan_score_max: number | null
+  plan_score_mean: number | null
 }
 
 interface EvalResponse {
@@ -588,7 +599,19 @@ interface EvalResponse {
   cvr: MetricSummary
   llm_relevance_score: MetricSummary
   user_feedback: MetricSummary
+  plan_score_stats: PlanScoreStats
 }
+
+const PLAN_SCORE_ROWS = [
+  ['min', 'Entry minimum', 'min'],
+  ['max', 'Entry maximum', 'max'],
+  ['mean', 'Entry mean', 'mean'],
+] as const
+const PLAN_SCORE_COLS = [
+  ['min', 'Min across entries'],
+  ['max', 'Max across entries'],
+  ['mean', 'Mean across entries'],
+] as const
 
 const METRICS = [
   ['cvr', 'CVR'],
@@ -612,10 +635,20 @@ function validEvalEntry(value: unknown): value is EvalEntry {
     && typeof value.created_at === 'string' && typeof value.retrieval_method === 'string'
     && nullableNumber(value.cvr) && nullableNumber(value.llm_relevance_score)
     && (nullableNumber(value.user_feedback) || typeof value.user_feedback === 'string')
+    && Array.isArray(value.plan_scores) && value.plan_scores.every(score => typeof score === 'number' && Number.isFinite(score))
+    && nullableNumber(value.plan_score_min) && nullableNumber(value.plan_score_max) && nullableNumber(value.plan_score_mean)
 }
 
 function validSummary(value: unknown): value is MetricSummary {
   return isRecord(value) && STATS.every(([key]) => nullableNumber(value[key]))
+}
+
+function validScoreSummary(value: unknown): value is ScoreSummary {
+  return isRecord(value) && nullableNumber(value.min) && nullableNumber(value.max) && nullableNumber(value.mean)
+}
+
+function validPlanScoreStats(value: unknown): value is PlanScoreStats {
+  return isRecord(value) && validScoreSummary(value.min) && validScoreSummary(value.max) && validScoreSummary(value.mean)
 }
 
 function validEvalResponse(value: unknown): value is EvalResponse {
@@ -623,6 +656,7 @@ function validEvalResponse(value: unknown): value is EvalResponse {
     && Array.isArray(value.data) && value.data.every(validEvalEntry)
     && typeof value.count === 'number' && Number.isInteger(value.count) && value.count >= 0
     && METRICS.every(([key]) => validSummary(value[key]))
+    && validPlanScoreStats(value.plan_score_stats)
 }
 
 function formatMetric(value: number | string | null): string {
@@ -630,6 +664,35 @@ function formatMetric(value: number | string | null): string {
   if (typeof value === 'string') return value
   if (value !== 0 && Math.abs(value) < 0.0001) return value.toExponential(2)
   return value.toLocaleString('en-US', { maximumFractionDigits: 4, useGrouping: false })
+}
+
+function PlanScoreStatsTable({ stats }: { stats: PlanScoreStats }) {
+  return (
+    <section className="panel plan-score-panel" aria-labelledby="plan-score-title">
+      <h2 id="plan-score-title">Plan score summary</h2>
+      <p className="muted">Each entry’s plan scores are reduced to a minimum, maximum, and mean. The table then takes the min, max, and mean of those values across the fetched entries.</p>
+      <div className="table-scroll" tabIndex={0} role="region" aria-label="Plan score combination table">
+        <table className="eval-table plan-score-table">
+          <thead>
+            <tr>
+              <th scope="col">Per-entry statistic</th>
+              {PLAN_SCORE_COLS.map(([col, label]) => <th key={col} scope="col">{label}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {PLAN_SCORE_ROWS.map(([row, label, short]) => (
+              <tr key={row}>
+                <th scope="row">{label}</th>
+                {PLAN_SCORE_COLS.map(([col]) => (
+                  <td key={col} title={`${short}-${col}`}>{formatMetric(stats[row][col])}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
 }
 
 function MetricChart({ result }: { result: EvalResponse }) {
@@ -765,6 +828,7 @@ function EvaluationPage() {
       {result && (
         <>
           <MetricChart result={result} />
+          <PlanScoreStatsTable stats={result.plan_score_stats} />
           <section className="panel entries-panel" aria-labelledby="entry-title">
             <div className="entries-heading">
               <h2 id="entry-title">Evaluation entries</h2>
@@ -777,6 +841,7 @@ function EvaluationPage() {
                     <thead><tr>
                       <th scope="col">ID</th><th scope="col">Created at</th><th scope="col">Retrieval method</th>
                       <th scope="col">CVR</th><th scope="col">LLM relevance</th><th scope="col">User feedback</th>
+                      <th scope="col">Plan min</th><th scope="col">Plan max</th><th scope="col">Plan mean</th>
                     </tr></thead>
                     <tbody>
                       {rows.map(entry => (
@@ -787,6 +852,9 @@ function EvaluationPage() {
                           <td>{formatMetric(entry.cvr)}</td>
                           <td>{formatMetric(entry.llm_relevance_score)}</td>
                           <td>{formatMetric(entry.user_feedback)}</td>
+                          <td>{formatMetric(entry.plan_score_min)}</td>
+                          <td>{formatMetric(entry.plan_score_max)}</td>
+                          <td>{formatMetric(entry.plan_score_mean)}</td>
                         </tr>
                       ))}
                     </tbody>

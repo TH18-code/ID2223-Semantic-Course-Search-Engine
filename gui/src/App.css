@@ -58,8 +58,7 @@ fieldset { padding: 0; border: 0; margin: 0 0 22px; min-width: 0; }
 .credit-input { display: flex; align-items: center; gap: 10px; max-width: 230px; }
 .credit-input span { color: var(--muted); font-size: 13px; }
 .preference-field { margin: 0 0 22px; }
-.language-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.level-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.language-grid, .level-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .requirement-grid { display: grid; gap: 10px; }
 .requirement-choice { align-items: flex-start; }
 .requirement-choice input { margin-top: 3px; }
@@ -122,7 +121,7 @@ footer { margin: 32px auto; text-align: center; color: var(--muted); font-size: 
   .course-list li { align-items: flex-start; flex-direction: column; gap: 7px; }
   .course-meta { justify-content: flex-start; }
   .rating-options { flex-wrap: wrap; }
-  .level-grid { grid-template-columns: 1fr; }
+  .language-grid, .level-grid { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
 
@@ -160,6 +159,10 @@ footer { margin: 32px auto; text-align: center; color: var(--muted); font-size: 
 .stat-label { color: var(--muted); margin-top: 9px; font-size: 10px; text-align: center; white-space: nowrap; }
 .stat-value { font-variant-numeric: tabular-nums; font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; text-align: center; width: 100%; }
 .metric-chart .hint { margin: 12px 3px 0; }
+.plan-score-panel h2 { font-size: 23px; margin: 0 0 8px; }
+.plan-score-panel .muted { margin-bottom: 16px; }
+.plan-score-table th:first-child, .plan-score-table td:first-child { text-align: left; }
+.plan-score-table tbody th { background: transparent; font-weight: 650; border-top: 1px solid var(--border); }
 .entries-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 15px; }
 .entries-heading .muted { margin: 0; }
 .table-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; }

@@ -5,3 +5,5 @@ fastapi
 uvicorn
 pydantic
 requests
+chromadb==1.5.9
+google-genai

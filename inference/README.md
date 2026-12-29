@@ -21,6 +21,11 @@ inference/
 
 ## Quick Start
 
+Set `SEMANTIC_BACKEND` at the top of `search_backend.py` to `"gemini"` (default) or `"minilm"`.
+Gemini uses the existing 748-dimensional `course_info_collection` in `course_data/databases/course_vector_database`.
+Set `GEMINI_API_KEY` in `.env` for Docker, or export it in the shell for local Python.
+After changing the backend, rebuild the inference container with `docker compose up -d --build inference_api`.
+
 ### 1. Local Python (no Docker)
 
 Run all commands from the **repository root** (`ID2223-Semantic-Course-Search-Engine/`):
@@ -53,7 +58,8 @@ Relevant `docker-compose.yml` settings:
 
 - **External URL (host / browser):** `http://localhost:81` (`ports: "81:8001"`)
 - **Internal URL (from other Docker containers):** `http://inference_api:8001`
-- **Database path:** `DATABASE_PATH=/data/course_database` (mounted read-only from `./course_data:/data:ro`)
+- **Database path:** `DATABASE_PATH=/data/databases/course_database` (mounted read-only from `./course_data:/data:ro`)
+- **Vector database path:** `VECTOR_DB_PATH=/data/databases/course_vector_database` (inference opens a temporary writable copy of the mounted database)
 - **Caches:**
   - `./inference/search_cache:/app/inference/search_cache` (reuses precomputed `.npy` embeddings)
   - `hf_cache:/app/.hf_cache` (persists downloaded Hugging Face model weights)
@@ -141,14 +147,14 @@ Exposes full course metadata (`department`, `campus`, `period_details`, `prerequ
 
 | Area | Decision | Rationale |
 | :--- | :--- | :--- |
-| **Data Source** | `course_data/course_database` (env override via `DATABASE_PATH`) | Reads Theo's SQLite (`Courses` + `Offerings`, 4,784 courses imported; 583 Spring 2027 EN MSc offerings, 141 in EECS). |
+| **Data Source** | `course_data/databases/course_database` (env override via `DATABASE_PATH`) | Reads Theo's SQLite (`Courses` + `Offerings`, 4,784 courses imported; 583 Spring 2027 EN MSc offerings, 141 in EECS). |
 | **Keyword Baseline** | `scikit-learn` TF-IDF (`stop_words="english"`, `ngram_range=(1, 2)`, `sublinear_tf=True`) | L2-normalized dot product gives cosine similarity; shares identical corpus text and filters with semantic search for fair comparison. |
-| **Semantic Search** | `SentenceTransformers` (`all-MiniLM-L6-v2`) | Local inference with no API cost; matches project proposal plan. |
+| **Semantic Search** | Gemini/Chroma or `SentenceTransformers` (`all-MiniLM-L6-v2`) | Select the backend in `search_backend.py`. Gemini queries the precomputed information collection with `RETRIEVAL_QUERY`; MiniLM uses its local index. |
 | **Embedding Cache** | `.npy` + `_meta.json` (`model_name`, SHA-256 `corpus_hash`, `num_courses`) | Automatically invalidates and rebuilds when the corpus or model changes; cuts full-KTH startup from 71.56 s to 0.79 s on CPU. |
 | **Indexed Text Fields** | `name` (×2 for title weight), `code`, `main_subject`, `department`, `description`, `course_content`, `learning_outcomes` | Missing/`None` fields are safely treated as empty strings. |
 | **Plan Builder** | Two-course combinations bucketed by `(credits, periods)` (top `top_k + 5` per bucket) | Avoids naive $O(N^2)$ pairing over the full catalog while preserving exact top-K ranking; `plan_score` is the mean of the two course scores. |
 | **Period Coverage** | `require_all_periods=False` by default (configurable per request) | Allows combinations inside the requested periods even if they only occupy one period (e.g., both in P4). Set `true` to require the union to cover all requested periods. |
-| **Exam / Project Flags** | Regex heuristic on `Courses.examination` **only** | Excludes `examination_comments`, because KTH appends a boilerplate disability statement containing `"examination"` / `"re-examining"` to nearly every course. Empty fields return `None`. |
+| **Exam / Project Flags** | Stored `Courses.has_exam` and `Courses.has_project` classifications | SQLite `NULL` is preserved as an unknown label. Confidence scores are loaded from the database. |
 | **Filter Semantics (`no_exams` / `project_included`)** | Filters strictly only when set to `true` | Passing `false` or `null` currently leaves the constraint unfiltered. |
 | **Cross-Semester & Cancelled Courses** | Exact `semester` match; excludes `is_cancelled=1` and `is_discontinued=1` | Keeps single-semester 15 hp plans unambiguous. |
 | **Port & Integration** | FastAPI on `"81:8001"` (host port 81, container port 8001) | Matches William's suggested `http://localhost:81` without requiring root privileges inside the container. |
